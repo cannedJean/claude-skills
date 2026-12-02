@@ -1218,7 +1218,7 @@ class PromptEngineeringAndGatesTestCase(DeepResearchTestBase):
         req_plan = json.loads((self.jobs_dir / "argon_warn_job" / "relay" / "request.json").read_text(encoding="utf-8"))
         self.assertEqual(req_plan["deadline"], 1200)
 
-        # 3. Approve with Argon automatically extends default 900s timeout to 1800s
+        # 3. Approve with Argon uses ARGON_TIMEOUT (the same 4200s cap as the default: agy's print timeout bounds both)
         report_out = self.out_dir / "argon_report.md"
         rc_app, _, _ = self.run_dr([
             "approve",
@@ -1228,7 +1228,7 @@ class PromptEngineeringAndGatesTestCase(DeepResearchTestBase):
         ])
         self.assertEqual(rc_app, 0)
         req_app = json.loads((self.jobs_dir / "argon_warn_job" / "relay" / "request.json").read_text(encoding="utf-8"))
-        self.assertEqual(req_app["timeout"], 1800)
+        self.assertEqual(req_app["timeout"], 4200)
 
 
 FOREIGN_URL = "https://gemini.google.com/app/foreign_conv_999"

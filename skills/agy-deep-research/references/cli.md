@@ -39,9 +39,9 @@ Every job subcommand takes `--job` (aliases `--job-dir`, `-j`).
 | Setting | Default | Argon / 카본 |
 |---|---|---|
 | `plan` / `edit` `--deadline` (the relay kills the driver after it) | `DEFAULT_PLAN_DEADLINE` 960 s | `ARGON_PLAN_DEADLINE` 1200 s |
-| `approve` / `auto` / `collect` `--timeout` (research wait budget; the driver's hard cap and `deep_research.py`'s stream wait) | `DEFAULT_TIMEOUT` 1200 s | `ARGON_TIMEOUT` 1800 s |
+| `approve` / `auto` / `collect` `--timeout` (research wait budget; the driver's hard cap and `deep_research.py`'s stream wait) | `DEFAULT_TIMEOUT` 4200 s | `ARGON_TIMEOUT` 4200 s |
 
-Inside a plan step the plan-card wait gets what the deadline leaves after the other waits, capped by `GEMINI_DR_PLAN_MAX_WAIT` (default 900 s). The research wait's single stall recovery needs `stall_s` (3600 s) without progress, so it can only happen when `--timeout` is larger than that plus the step's margins; with the default the wait ends first with `RESEARCH_TIMEOUT` (collect later). A deadline or timeout too short for the step's own waits is `DEADLINE_TOO_SHORT`.
+Inside a plan step the plan-card wait gets what the deadline leaves after the other waits, capped by `GEMINI_DR_PLAN_MAX_WAIT` (default 900 s). The research wait's single stall recovery needs `stall_s` (3600 s) without progress, so it can only happen when `--timeout` is larger than that plus the step's margins; the default 4200 s (70 minutes, more than twice the one measured research of about 19 minutes) leaves room for it. The default is the largest round value whose relay deadline (`--timeout` plus 3 minutes; `auto` plus 7) still leaves agy about 10 minutes of its own turns inside `agy_task.py`'s shortest deep-research print timeout (90 minutes at effort low; medium 135, high 180). A larger `--timeout` on `collect` may outlast agy at effort low. A deadline or timeout too short for the step's own waits is `DEADLINE_TOO_SHORT`.
 
 ## Output fields
 
@@ -70,7 +70,7 @@ Leave the agy settings at their defaults: agy only runs `relay_step.py`.
 |---|---|---|
 | `flash` | Hydrogen | Fast, broad scoping with low quota use |
 | `pro` (default) | Neon | Standard literature reviews and technical comparisons |
-| `argon` / `carbon` | 카본 | Frontier reasoning. One run uses a large share of the subscription quota: never in `auto`; longer deadline and timeout apply automatically |
+| `argon` / `carbon` | 카본 | Frontier reasoning. One run uses a large share of the subscription quota: never in `auto` (`auto` warns for either); the longer plan deadline applies automatically |
 
 The driver matches the menu items the app shows at run time (`model_aliases` in `locators.json`); a request no item matches is `MODEL_NOT_AVAILABLE` with `details.available`, several matches `MODEL_AMBIGUOUS`. `GEMINI_DR_THINKING` (`low` / `medium` / `high`; ko menu words are tried too) sets the thinking level.
 
@@ -86,6 +86,7 @@ The driver matches the menu items the app shows at run time (`model_aliases` in 
 | Gemini model | `Pro` / `high` | `pro`, `3.8 pro`, `pro 3.8`, `high`, `높음`, `pro high`, `pro-high`, `pro (높음)`, `프로`, `advanced` |
 | Gemini model | `Flash` / `high` | `flash`, `flash 3.8`, `flash-3.8`, `flash3.8`, `3.8 flash`, `플래시` |
 | Gemini model | `Argon` / `high` | `argon`, `아르곤` |
+| Gemini model | `Carbon` / `high` (the 카본 item, Argon's settings) | `carbon`, `카본` |
 
 An invalid effort exits 5 (`INVALID_EFFORT`).
 

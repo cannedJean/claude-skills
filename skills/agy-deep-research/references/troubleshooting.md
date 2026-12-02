@@ -50,11 +50,11 @@ The research wait reads the tree only; it never refreshes while progress (node c
 | End | When | Then |
 |---|---|---|
 | `completed` | No stop button, the done phrase and a report control, held for 20 seconds | Report gates, step 7 of SKILL.md |
-| `RESEARCH_TIMEOUT` | The wait reached its cap, which `--timeout` sets (default 1200 s, Argon 1800 s) | Collect later; a longer research may need `collect --timeout` larger than the default |
+| `RESEARCH_TIMEOUT` | The wait reached its cap, which `--timeout` sets (default 4200 s) | Collect later; a longer research may need `collect --timeout` larger than the default |
 | `RECOVERY_UNAVAILABLE` | `stall_s` (3600 s) without change, and the job's return link (a sidebar link whose url equals the job's) is not visible now; nothing refreshed | Collect later |
 | `RESEARCH_STALLED` | No change for `stall_s` again after the one recovery (app menu reload, back through that link), or the recovery failed | Collect later |
 
-The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's margins. Every result reports `longest_no_change_s` and `recoveries`. A research keeps running on Gemini's side after the wait ends; `collect` binds the same conversation as long as the hidden instance still shows it (no other job, no `app close`).
+The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's margins (the default 4200 s does). Every result reports `longest_no_change_s` and `recoveries`. A research keeps running on Gemini's side after the wait ends; `collect` binds the same conversation as long as the hidden instance still shows it (no other job, no `app close`).
 
 ## Workers and the relay
 

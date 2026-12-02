@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover
     Protocol = object  # type: ignore
 
 SETUP_HINT = ("UI Automation needs the driver venv with comtypes==1.4.11: run "
-              "`python scripts/deep_research.py setup` (Windows only)")
+              "`python scripts/deep_research.py setup --with-venv` (Windows only; a download from PyPI: ask the user first)")
 WINDOW_CLASS = "Chrome_WidgetWin_1"
 DOCUMENT_AUTOMATION_ID = "RootWebArea"
 

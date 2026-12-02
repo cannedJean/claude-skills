@@ -14,7 +14,9 @@ stderr captured to files, parses the `=== [PLAN_REVIEW_HOOK_START] ===` payload 
 too, so nothing the plan says passes through a language model's transcription.
 
 request.json fields
+  relay_version   the caller's protocol version (refused when newer than RELAY_VERSION)
   step            plan | edit | approve | collect | auto | probe
+  seq             the caller's step number (result.json and logs carry it; the acted flags are sticky per seq)
   driver          absolute path of run_deep_research.py (optional: next to this file, then the agy install)
   python          absolute path of the driver venv's interpreter (deep_research.py writes it for every job step);
                   the driver and the probe run as `<python> -I -X utf8 <driver> ...`. Validated (absolute, an existing
@@ -23,13 +25,20 @@ request.json fields
   prompt_file     plan:            UTF-8 file with the exact research prompt
   feedback_file   edit:            UTF-8 file with the plan modification instructions
   resume_url      edit/approve/collect: the conversation URL returned by the plan step
-  output          approve/collect: where the Markdown report goes
-  timeout         approve/collect: seconds to wait for the report (driver --timeout, default 1200)
+  output          approve/collect/auto: where the Markdown report goes (the staged relay/report_<seq>.md)
+  expected_url    approve: the reviewed conversation (PLAN_CHANGED gate)
+  expected_plan_count
+                  approve: the reviewed plan-control turn count (PLAN_CHANGED gate)
+  timeout         approve/collect/auto: seconds to wait for the report (driver --timeout, default 4200)
   deadline        plan/edit: seconds before the driver is killed (deep_research.py sets it)
   mode            approve/collect: "wait" (default: block until the report is in) or "detach" (start a worker
                   that keeps running after this process exits; result.json appears when the research is done)
-  show            true to show the Gemini window if the driver (re)starts the app
+  show            ignored by the driver (it runs on the hidden desktop only); passed on as --show
+  gemini_model    the job's model, informational (the driver reads env GEMINI_DR_MODE)
+  gemini_thinking the job's thinking level, informational (the driver reads env GEMINI_DR_THINKING)
   env             {NAME: value} added to the driver's environment (a detached worker does not inherit the caller's)
+  allow_probe_error
+                  collect: true runs the driver even when the read-only probe failed (deep_research.py sends false)
   (an old request's endpoint field `cdp_url` is ignored)
 
 `collect` never starts a research: the driver's `--step collect` never invokes anything but the stall recovery
@@ -209,7 +218,7 @@ PLAN_MISMATCH_HINT = ("the hidden Gemini app showed another conversation during 
                       "reviewed plan is unchanged unless prompt_sent is true; edit " + NOT_SHOWN)
 PLAN_DEADLINE = 420
 RESEARCH_DEADLINE_MARGIN = 180   # approve / collect: the driver is killed at timeout + this (setup, start, extraction)
-REPORT_TIMEOUT = 1200
+REPORT_TIMEOUT = 4200   # deep_research.DEFAULT_TIMEOUT
 PROMPT_ARGV_CAP = 28000
 REPORT_MIN_CHARS = 400
 RETRY_ONCE = ("DEEP_RESEARCH_TOGGLE_NOT_FOUND",)   # transient right after the driver opens a new chat (seen live)

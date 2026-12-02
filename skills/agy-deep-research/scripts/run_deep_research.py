@@ -85,7 +85,7 @@ DRIVER_ERROR_PREFIX = relay_step.DRIVER_ERROR_PREFIX   # stderr: the record rela
 DEADLINE_ENV = relay_step.STEP_DEADLINE_ENV       # the relay's deadline for this run (seconds)
 RELAY_PLAN_DEADLINE = relay_step.PLAN_DEADLINE    # single source: the relay's default plan/edit deadline
 RELAY_RESEARCH_MARGIN = relay_step.RESEARCH_DEADLINE_MARGIN   # relay: approve/collect deadline = timeout + this
-DEFAULT_TIMEOUT_S = 1200   # --timeout default (the relay's REPORT_TIMEOUT)
+DEFAULT_TIMEOUT_S = relay_step.REPORT_TIMEOUT   # --timeout default (4200)
 SETUP_MARGIN_S = 60    # host ensure, menus and typing before the timed waits of a plan/edit step
 MIN_CARD_WAIT_S = 60   # measured: a plan card appears about 21 s after the send
 EXTRACT_MARGIN_S = 60  # extraction, the output file and the report block after the research wait
@@ -384,7 +384,7 @@ def parse_args(argv=None):
     parser.add_argument("--job-dir", type=str,
                         help="The job directory (default: the current directory, where the relay runs the driver).")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S,
-                        help="Research wait budget in seconds when the relay gives no deadline (default: 1200); "
+                        help="Research wait budget in seconds when the relay gives no deadline (default: 4200); "
                              "under the relay the wait fits its deadline.")
     parser.add_argument("--show", action="store_true", help="Ignored: plan / edit / probe run on the hidden desktop only.")
     parser.add_argument("--dry-run", action="store_true",

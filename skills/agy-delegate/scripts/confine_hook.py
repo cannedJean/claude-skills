@@ -25,7 +25,8 @@ In deep-research mode (AGY_CONFINE_MODE="deep-research"):
     .psm1 .vbs .vbe .js .jse .wsf .wsh .lnk .pif .scr .msc .hta .cpl), Python artefacts (.py .pyw .pyc .pyo .pyz
     .pth), anything under __pycache__, and files named python/python3/py with any extension.
   - run_command must match exactly INTERP [FLAGS] SCRIPT --job JOB (also --job=JOB; no trailing --worker or any
-    other argument: relay_step.py starts its own worker with Popen, agy never does) (no ' ^ % ! & | < > ( ) ; ` $ or
+    other argument: relay_step.py starts its own worker, on Windows through WMI first and Popen as the fallback;
+    agy never does) (no ' ^ % ! & | < > ( ) ; ` $ or
     newline anywhere; only ASCII space/tab between tokens; tokens fully double-quoted or unquoted; paths compared
     literally, ASCII A-Z case and separator folded only, non-ASCII case look-alikes refused): INTERP a bare python / python3 / py (optionally .exe) or the literal sys.executable, FLAGS from
     -u -B -E -s -S -O -OO, SCRIPT the canonical
