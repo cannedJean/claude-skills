@@ -38,3 +38,15 @@ Ledgers, review packages, X2 inputs/outputs and verdicts (git-ignored, this PC o
 ## 5. Rules (unchanged)
 
 Never run the real app, a browser, a patcher or anything with `--remote-debugging-port` outside an approved live budget; never write under `%LOCALAPPDATA%\Google\Gemini\`; tests only with fakes (`tests/sandbox.py` first); no conversation URLs, account strings or local user paths in commits, docs, logs or agy inputs; never read the user's other conversations; no push / PR / installed-copy edits / system-Python installs without approval.
+
+## 6. G4 live run (2026-12-02, user-approved budget: 2 plan sends, 1 edit, 2 research runs)
+
+Used: 2 plan sends; edit 0; research 0. Run environment: Anaconda Python 3.12 for deep_research.py (the PATH python is the Microsoft Store Python, whose AppData virtualization hides the tool's files from other processes), job folders, skill copy (`--dr-skill-dir`) and venv (`AGY_DR_VENV`) outside the user profile (`C:gy-x2\…`), agy relay model `gemini-4-hydrogen-high` (the default `flash 3.8` → gemini-3.8-flash no longer exists in agy 1.5.21).
+
+Worked live: setup --with-venv (hash-pinned comtypes), signin (user), doctor on the hidden desktop (D2, four switches on the browser command line, menu quit), R6 measured on every step with zero foreground events and zero visible windows of ours, mode selection (Neon 높음) and Deep Research toggle, prompt SetValue + read-back + send, conversation binding, one §11-12 recovery (reload → fresh chat → sidebar link by URL → re-bound), app close.
+
+Fixed from live evidence (commits): 2d41a05 D2 launch check accepts profile activity (an existing profile does not rewrite Local State); fb77528 wait for the conversation document after launch; 8ec4895 tools / mode buttons advertise Expand, not Invoke; c73b023 Gemini's generic error reply ("죄송합니다. 문제가 발생했습니다…") is GEMINI_ERROR_RESPONSE; e38d617 wait for the composer after a fresh launch.
+
+**Blocking finding (G-X, design-relevant):** after each of the two plan sends the hidden window showed the reply turn as an empty container — no plan card, no stop button — for 12–13 minutes (PLAN_TIMEOUT), once on an instance idle ~33 min, once sent ~21 s after a fresh launch, both with all four switches. A no-send reload after the first showed Gemini's generic error reply. So spec §23.2's assumption (the switches keep the hidden window rendering) does not hold for the plan reply on this PC, and the plan step has no reload path. Next: decide the design response (e.g. a reload-once recovery in the plan wait when the reply turn stays empty and no stop button shows; or test rendering with the user's other PC / a visible-window comparison), then a new live budget.
+
+Owed code follow-ups: refuse a Microsoft Store Python in preflight/setup; DEFAULT_AGY_MODEL to a model agy lists; relay requests carry local paths (document "keep dr dir, venv and jobs outside the profile" or make the request path-free); doctor reads too early to judge sign-in/locators on a fresh launch; doctor failures drop the foreground summary.
