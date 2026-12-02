@@ -552,6 +552,24 @@ class PlanFlowTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
         self.assertEqual(tree.actions, [])  # never retried
 
+    def test_generic_error_reply_is_recognised(self):
+        # live 2026-12-02: the reply turn held only this text plus its action buttons
+        for fixture, old, text in (
+                ("plan_flow_ko.json", "요청하신 작업을 처리하는 중에 오류가 발생했습니다. 다시 시도해 주시겠어요?",
+                 "죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요."),
+                ("plan_flow_en_synthetic.json", "Something went wrong while processing your request.",
+                 "Sorry, something went wrong. Please try your request again.")):
+            with self.subTest(fixture=fixture):
+                spec = load(fixture)
+                spec["state"] = "bound"
+                set_auto(spec, "bound", "error", 2)
+                rename(spec, old, text)
+                tree = AutoTree(spec)
+                with self.assertRaises(steps.StepError) as cm:
+                    steps.wait_plan_and_cancel(tree, locs(), cfg(), BOUND, 0)
+                self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
+                self.assertEqual(tree.actions, [])
+
     def test_safety_phrase_blocks(self):
         spec = load("plan_flow_ko.json")
         spec["state"] = "bound"

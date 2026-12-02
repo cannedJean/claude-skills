@@ -66,7 +66,8 @@ class LocatorTests(unittest.TestCase):
                       "re:Reload.*", "로그인", "Sign in", "Gemini 프롬프트 입력",
                       "Enter a prompt for Gemini"]:
             self.assertIn(label, flat)
-        self.assertEqual(sorted(locs["error_phrases"]), ["요청하신 작업을 처리하는 중에 오류가 발생했습니다"])
+        self.assertEqual(sorted(locs["error_phrases"]), ["Sorry, something went wrong", "요청하신 작업을 처리하는 중에 오류가 발생했습니다",
+                                                        "죄송합니다. 문제가 발생했습니다"])
         self.assertEqual(sorted(locs["safety_phrases"]), ["단지 언어 모델일 뿐", "도와드릴 수가 없습니다"])
         self.assertIn("조사 계획 생성 중", locs["status_phrases"])
         self.assertEqual(locs["model_aliases"]["pro"], "Neon")

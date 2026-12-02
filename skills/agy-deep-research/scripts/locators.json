@@ -36,6 +36,6 @@
   "surfaces_allowed": ["re:^https://gemini\\.google\\.com/app(/[0-9a-f]{8,})?$", "re:^app://bundle/src/top_bar/", "re:^blob:"],
   "status_phrases": ["조사 계획 생성 중"],
   "safety_phrases": ["도와드릴 수가 없습니다", "단지 언어 모델일 뿐"],
-  "error_phrases": ["요청하신 작업을 처리하는 중에 오류가 발생했습니다"],
+  "error_phrases": ["요청하신 작업을 처리하는 중에 오류가 발생했습니다", "죄송합니다. 문제가 발생했습니다", "Sorry, something went wrong"],
   "model_aliases": {"pro": "Neon", "flash": "Hydrogen", "argon": "카본", "carbon": "카본"}
 }
