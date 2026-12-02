@@ -429,7 +429,7 @@ def _is_number(v) -> bool:
 def _session_record_pids(rec: Optional[dict], byid: dict, profile_dir: str, *, require_created: bool) -> List[int]:
     """Verified process tree for a browser_pid recorded in host.json (`require_created`: its `mode` and the
     `browser_created` time must match the live process) or relay/driver_state.json (its `host_mode`, and `at` must be
-    numeric with the process created no later than `at` + LAUNCH_SLACK_S). Mode exactly "D1" or "D2", browser_pid a
+    numeric with the process created no later than `at`). Mode exactly "D1" or "D2", browser_pid a
     positive int, and the command line must match the mode (D2: our --user-data-dir; D1: none). Anything missing or
     malformed yields no pids - never a guess."""
     if not isinstance(rec, dict):
@@ -448,7 +448,9 @@ def _session_record_pids(rec: Optional[dict], byid: dict, profile_dir: str, *, r
             return []
     else:
         at = rec.get("at")
-        if not _is_number(at) or proc.created > float(at) + gemini_host.LAUNCH_SLACK_S:
+        # X2-B-10: no slack - the driver saves the state while our browser runs, so that browser was created
+        # before `at`; a process created after it is a reused pid (both times come from the same system clock)
+        if not _is_number(at) or proc.created > float(at):
             return []
     if mode == "D2" and not gemini_host.is_our_instance(proc, profile_dir):
         return []

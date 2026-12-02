@@ -720,6 +720,28 @@ def set_aside(path, relay_dir, name, written_since=None):
     return None
 
 
+def clear_output(req, relay_dir, seq):
+    """X2-B-2: nothing already at req["output"] may pass as this run's report (agy could have planted it). Before the
+    driver starts, a file there is moved to relay/preexisting_<seq>.report.md (kept as evidence), else removed.
+    -> None, or an error result (the caller writes it and does not start the driver: fail closed)"""
+    out = req.get("output")
+    if not out or not os.path.lexists(out):
+        return None
+    if set_aside(out, relay_dir, f"preexisting_{seq}.report.md") is None:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    if not os.path.lexists(out):
+        return None
+    res = base_result(req)
+    res.update({"status": "error", "code": "OUTPUT_NOT_CLEARED", "exit_code": 3,
+                "message": "a file already at the report output path could not be moved out of the way; the driver "
+                           "was not started",
+                "hint": "report this; the caller decides what happens next"})
+    return res
+
+
 def count_sources(markdown):
     """Numbered entries under the legacy `## 참고 출처 (Sources)` heading, else the http(s) links of the report (a
     report_md report renders Gemini's own headings and `- ` items: X2-C-5). Same rule as deep_research.py's
@@ -865,6 +887,10 @@ def do_step(job, req, relay_dir, result_path):
     drv_env = dict(req.get("env") or {}) if isinstance(req.get("env"), dict) else {}
     drv_env[STEP_DEADLINE_ENV] = str(deadline)
     # R6: relay_step runs under agy's hidden exebox desktop, so foreground tracing happens in deep_research.py, never here.
+    not_cleared = clear_output(req, relay_dir, seq)   # X2-B-2: only this run's driver may supply the report
+    if not_cleared:
+        write_result(result_path, not_cleared)
+        return not_cleared, 3
     run = run_driver(argv, job, out_log, err_log, deadline, allow_missing, progress_path=progress, extra_env=drv_env, **conv_kw)
     err = classify(run, step)
     retried = False
@@ -874,6 +900,10 @@ def do_step(job, req, relay_dir, result_path):
         retried = True
         out_log = os.path.join(relay_dir, prefix + "b.stdout.txt")
         err_log = os.path.join(relay_dir, prefix + "b.stderr.txt")
+        not_cleared = clear_output(req, relay_dir, seq)
+        if not_cleared:
+            write_result(result_path, not_cleared)
+            return not_cleared, 3
         run = run_driver(argv, job, out_log, err_log, deadline, allow_missing, progress_path=progress, extra_env=drv_env, **conv_kw)
         err = classify(run, step)
     res = base_result(req, run)

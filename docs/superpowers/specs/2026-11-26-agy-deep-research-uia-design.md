@@ -256,7 +256,7 @@ Claude Code
 9. **복구 통일**: §11-10의 단순 새로고침을 §11-12(새로고침 + 전체 URL 정확 일치 재진입, 사이드바 지연 로드 15초 재시도)로 바꾼다. 재진입 링크는 `https://gemini.google.com/app/<id>` 정확 일치만, Hyperlink 대상은 gemini.google.com만 허용한다(F2, S7).
 10. **장애**: 단계 중 앱 소실은 `APP_RESTARTED`(전송 전이면 재시도, 후면 job error). `HOST_DESKTOP_LOST`. COM 호출은 작업 스레드 + 타임아웃. REPORT_TIMEOUT이어도 인스턴스를 닫지 않는다. 시간 측정은 단조 시계(F8, F9, F12, F14, F15).
 11. **R6 강화**: `--show`는 signin·doctor 전용이다. 우리 인스턴스가 기본 데스크톱 포그라운드가 되면 단계 실패. 분리 작업자 동안 계측 프로세스를 유지하고, 작업자가 끝나면 함께 종료한다(S6, F18, B3).
-12. **confinement 강화**: `job.json`·`relay/foreground.jsonl`을 deep-research 보호 목록에 추가한다(S5-3, 사실 확인). venv는 `-I`/`-s -E`로 실행하고 `comtypes`는 `--require-hashes`로 설치한다. 앱 실행 환경에서 `NODE_*`/`ELECTRON_*`를 제거한다(S9, S11).
+12. **confinement 강화**: `job.json`·`relay/foreground.jsonl`을 deep-research 보호 목록에 추가한다(S5-3, 사실 확인). X2-B-2 이후 deep-research 모드는 `relay/` 아래의 모든 쓰기를 거부한다(`relay/report_<seq>.md`, `relay/conversation.json`, `relay/progress.jsonl` 포함). relay_step은 드라이버 시작 전에 출력 경로의 기존 파일을 치우고, approve·collect·auto는 agy 실행 전에 그 seq의 staged report를 지운다. venv는 `-I`/`-s -E`로 실행하고 `comtypes`는 `--require-hashes`로 설치한다. 앱 실행 환경에서 `NODE_*`/`ELECTRON_*`를 제거한다(S9, S11).
 13. **보고서 완전성**: 완료 = 완료 신호 + 길이 2회 안정 + 복구 후 재판독 일치. 여기에 구조 검사(제목·출처 링크·표 행 일관성)를 더한다. 클립보드 교차 확인은 기본 꺼짐 + 사용자 확인 + 클립보드 기록 제외(F17, F23, S8). R3의 "복사 경로 교차 확인"을 구조 검사로 대체할지는 G3 결정.
 14. **doctor 한계 명시**: 무쿼터 doctor는 지금 화면에서 확인 가능한 로케이터만 검증한다. 나머지는 마지막 성공 실행의 해석 기록과 비교해 표시한다(U8, F7).
 

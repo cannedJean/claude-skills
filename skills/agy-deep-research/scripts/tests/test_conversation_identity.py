@@ -282,14 +282,21 @@ class TestRelayIdentity(unittest.TestCase):
     def test_report_written_by_this_run_without_provenance_is_set_aside(self):
         run = make_run("[10:00:00] an older driver prints no provenance\n")
         run.started_at = time.time() - 5
-        with open(self.output, "w", encoding="utf-8") as f:
-            f.write(REPORT_MD)
-        res, _, _, _ = self.do(self.req("collect"), self.probe(), run)
+
+        def driver_writes_report(*_a, **_kw):   # this run's driver writes the output file (X2-B-2: a file already
+            with open(self.output, "w", encoding="utf-8") as f:   # there before the driver starts is moved aside)
+                f.write(REPORT_MD)
+            return run
+
+        with patch.object(rs, "probe_page", return_value=self.probe()), \
+                patch.object(rs, "run_driver", side_effect=driver_writes_report):
+            res, _ = rs.do_step(self.job, self.req("collect"), self.relay_dir, self.result_path)
         self.assertEqual(res.get("code"), "REPORT_PROVENANCE_MISSING")
         self.assertFalse(os.path.exists(self.output))
         self.assertTrue(os.path.isfile(os.path.join(self.relay_dir, "rejected_3.report.md")))
 
-    def test_older_report_file_without_provenance_is_left_alone(self):
+    def test_older_report_file_is_moved_aside_before_the_driver_not_destroyed(self):
+        # X2-B-2: nothing already at the output path may pass as this run's report; it is kept as evidence
         with open(self.output, "w", encoding="utf-8") as f:
             f.write(REPORT_MD)
         old = time.time() - 3600
@@ -298,7 +305,9 @@ class TestRelayIdentity(unittest.TestCase):
         run.started_at = time.time() - 5
         res, _, _, _ = self.do(self.req("collect"), self.probe(), run)
         self.assertEqual(res.get("code"), "REPORT_PROVENANCE_MISSING")
-        self.assertTrue(os.path.isfile(self.output))
+        self.assertFalse(os.path.exists(self.output))
+        with open(os.path.join(self.relay_dir, "preexisting_3.report.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), REPORT_MD)
 
     def test_auto_plan_is_read_only_from_before_the_report(self):
         real = "--- [Research Plan] ---\nREAL PLAN\n-----------------------\n"

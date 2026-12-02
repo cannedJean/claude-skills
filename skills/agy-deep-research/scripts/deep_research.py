@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import datetime as _dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -156,6 +157,11 @@ SURFACE_RESEARCH_HINT = (
     "a window outside the Gemini conversation (a crash-reporting or settings dialog) appeared in the app, so the wait "
     "ended and nothing more was clicked. The research may still finish in this job's own conversation: once the "
     "dialog is closed, run `collect` later (never approve again)."
+)
+RELAY_NO_WORKER_HINT = (
+    "agy's relay step wrote neither relay/started.json nor relay/result.json, so no research worker runs for this "
+    "step (agy_rc is agy's exit code). Nothing from this step is used. Run `status`: if a research runs in this job's "
+    "conversation, run `collect` later; otherwise start a new job."
 )
 PLAN_STEP_HINT = (
     "another job or the user moved the shared Gemini page during this step; nothing from it was used. Repeat the step "
@@ -339,6 +345,8 @@ def failure_hint(res: dict, code: str) -> str | None:
     if code == "UNEXPECTED_SURFACE" and (res.get("step") == "collect" or (
             res.get("step") in ("approve", "auto") and res.get("confirm_clicked"))):
         return SURFACE_RESEARCH_HINT   # it ended a research wait (exit code unchanged)
+    if code == "RELAY_NO_WORKER":
+        return RELAY_NO_WORKER_HINT
     if code == "PLAN_CARD_STALE":
         return PLAN_CARD_STALE_AUTO_HINT if res.get("step") == "auto" else PLAN_CARD_STALE_HINT
     if code != "CONVERSATION_MISMATCH":
@@ -1502,8 +1510,10 @@ def _preflight_instances(host, host_error: str | None, warnings: list) -> dict:
 
 # --- app menu quit ----------------------------------------------------------------------------------------------
 def _act_any(tree, node, prefs=("invoke", "expand", "default_action")) -> str:
-    """Act with an advertised pattern first, then the others (menu items may not advertise theirs)."""
-    order = [p for p in prefs if p in node.patterns] + [p for p in prefs if p not in node.patterns]
+    """Act with the first pattern of `prefs` the node advertises. A node that advertises none raises
+    PatternNotSupported (X2-B-17: the real backend refuses unadvertised patterns anyway); menu_quit's caller then
+    falls back to WM_CLOSE."""
+    order = [p for p in prefs if p in node.patterns]
     last: BaseException | None = None
     for p in order:
         try:
@@ -2154,7 +2164,9 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
     from `<job>/relay/foreground.jsonl`. Also handles a persisted `job['fg_tracer']` record (`--no-wait`, an earlier
     step): stop file, wait, then a kill verified by pid and creation time.
     A run without an end record (killed / crashed) or one that ended on `max_duration` is `measured: False` (its
-    reason kept) even when it recorded events; a recorded violation always stays `violated: True`."""
+    reason kept) even when it recorded events; so is a run whose every sample failed (`sample_errors`) or whose pid
+    inventory never once succeeded (`no_pid_inventory`) unless it recorded a violation; a recorded violation always
+    stays `violated: True`."""
     wait_s = float(FG_STOP_WAIT_S if stop_wait_s is None else stop_wait_s)
     if not isinstance(h, dict):
         return {"measured": False, "reason": "not_started", "violated": False}
@@ -2220,6 +2232,17 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
     elif "samples" in out and out.get("samples", 0) == 0 and not out.get("violated"):
         out["measured"] = False
         out["reason"] = "no_samples"
+    elif not out.get("violated"):
+        # X2-B-4: a trace that never once read the foreground, or never once knew our pids, saw nothing
+        samples, errors = out.get("samples"), out.get("sample_errors")
+        ours = out.get("ours") if isinstance(out.get("ours"), dict) else {}
+        refreshes, refresh_errors = ours.get("pid_refreshes"), ours.get("pid_refresh_errors")
+        if isinstance(samples, int) and isinstance(errors, int) and samples > 0 and errors >= samples:
+            out["measured"] = False
+            out["reason"] = "sample_errors"
+        elif refreshes == 0 and isinstance(refresh_errors, int) and refresh_errors > 0:
+            out["measured"] = False
+            out["reason"] = "no_pid_inventory"
     out["violated"] = bool(out.get("violated"))
     return out
 
@@ -2324,18 +2347,30 @@ def _fg_record_to_settle(rec) -> bool:
     return isinstance(rec, dict) and not rec.get("settled") and bool(rec.get("run_id")) and bool(rec.get("path"))
 
 
+WORKER_MAY_RUN_STATUSES = ("running", "timeout")   # a detached worker was started and may not have ended yet
+
+
 def _refuse_if_worker_running(job_dir: Path, job: dict | None, rec: dict) -> None:
     """A detached-worker trace whose worker still runs is measuring that worker: stopping it would leave the
-    worker unmeasured. Refuse with JOB_WORKER_RUNNING (nothing stopped, nothing started, no seq bump)."""
+    worker unmeasured. Refuse with JOB_WORKER_RUNNING (nothing stopped, nothing started, no seq bump). Also refused
+    (fail closed) when the job's status says a worker may run but no worker pid can be established: relay/started.json
+    missing, malformed or without a pid, and job.worker_pid unset."""
     if not rec.get("detached_worker"):
         return
     started = read_json_safe(job_dir / "relay" / "started.json") or {}
     pid = (started.get("worker_pid") or started.get("pid")) if isinstance(started, dict) else None
     pid = pid or (job or {}).get("worker_pid")
+    job_id = (job or {}).get("job_id") or job_dir.name
     if pid and pid_alive(pid):
         die(f"the detached research worker of this job (pid {pid}) is still running", 2, code="JOB_WORKER_RUNNING",
-            job_id=(job or {}).get("job_id") or job_dir.name, worker_pid=pid,
+            job_id=job_id, worker_pid=pid,
             hint="wait for it to finish or run `collect` (it streams the running worker); nothing was changed")
+    if not pid and (job or {}).get("status") in WORKER_MAY_RUN_STATUSES:
+        die("this job's detached research worker may still be running, but no worker pid can be established "
+            "(relay/started.json is missing or malformed and job.json records none)", 2, code="JOB_WORKER_RUNNING",
+            job_id=job_id, worker_pid=None,
+            hint="nothing was changed. Its tracer is left running until the worker writes this step's result or its "
+                 "own time limit ends; once no relay worker of this job runs, start a new job (a new job id)")
 
 
 def _refuse_if_fg_violated(job_dir: Path, job: dict) -> None:
@@ -3035,7 +3070,8 @@ def cmd_approve(a) -> int:
     relay_dir = job_dir / "relay"
     result_file = relay_dir / "result.json"
     started_file = relay_dir / "started.json"
-    for f in (result_file, started_file):
+    # X2-B-2: a staged report already at this seq's path (planted, or left over) never passes as this step's
+    for f in (result_file, started_file, staged_report_path(job_dir, seq)):
         if f.exists():
             f.unlink()
 
@@ -3090,10 +3126,14 @@ def cmd_approve(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
-    if started is None and res_now is None and getattr(a, "no_wait", False):
-        # no worker recorded and no result: nothing will write this seq's result.json - stop the tracer now
+    if started is None and res_now is None:
+        # X2-B-5: no worker recorded and no result (agy failed): nothing will write this seq's result.json, with or
+        # without --no-wait - stop and enforce the tracer now and fail the step instead of polling to STREAM_TIMEOUT
         fg = stop_fg_tracer(fg_handle)
         _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
+        fail_job(job_dir, job, {"step": "approve", "seq": seq}, "RELAY_NO_WORKER",
+                 f"the approve relay started no research worker and wrote no result (agy exit code {rc})", 2,
+                 agy_rc=rc, foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
     job["status"] = "running"
     for stale in ("error_code", "error_message"):
         job.pop(stale, None)
@@ -3353,7 +3393,7 @@ def cmd_collect(a) -> int:
     job["out_path"] = str(out_path)
     save_job(job_dir, job)
 
-    for f in (result_file, started_file):
+    for f in (result_file, started_file, staged_report_path(job_dir, seq)):   # X2-B-2, as in approve / auto
         if f.exists():
             f.unlink()
 
@@ -3399,6 +3439,14 @@ def cmd_collect(a) -> int:
         res_after = read_json_safe(result_file) or dr_res
         if res_after and res_after.get("status") == "started":
             if getattr(a, "no_wait", False):
+                # X2-B-15: record the worker as approve --no-wait does
+                started_now = read_json_safe(started_file) or {}
+                job["status"] = "running"
+                for stale in ("error_code", "error_message"):
+                    job.pop(stale, None)
+                job["worker_pid"] = (started_now.get("worker_pid") or started_now.get("pid")
+                                     or res_after.get("worker_pid") or res_after.get("pid"))
+                save_job(job_dir, job)
                 res_after = dict(res_after, fg_run_id=run_id)
                 print(json.dumps(res_after, ensure_ascii=False, indent=2))
                 return 0
@@ -3409,6 +3457,7 @@ def cmd_collect(a) -> int:
         fg = stop_fg_tracer(fg_handle)
         if not res_after:
             _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
+            save_job(job_dir, job)   # X2-B-15: the tracer record is settled
             die("relay/result.json was not produced during collect step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
                 foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
         return finalize_completed_report(job_dir, job, res_after, out_path, fg=fg, a=a)
@@ -3426,6 +3475,7 @@ def cmd_collect(a) -> int:
     res_after = read_json_safe(result_file) or dr_res
     if not res_after:
         _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
+        save_job(job_dir, job)   # X2-B-15: the tracer record is settled
         die("relay/result.json was not produced during collect step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
             foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
@@ -3442,7 +3492,13 @@ def cmd_collect(a) -> int:
 
 
 def run_cmd_init(a) -> int:
+    # X2-B-3: a re-initialised job dir is a new generation exactly as in auto: a violated job stays spent, a live
+    # detached worker is refused, and the earlier generation's tracer is stopped (and recorded) before relay/ moves
+    prior_fg = _stop_prior_generation_fg_tracer(a)
     job_id, job_dir, job = _init_job_internal(a)
+    if prior_fg is not None:   # recorded on the new generation (a violated one was refused above)
+        job["foreground_invariant_previous"] = prior_fg
+        save_job(job_dir, job)
     res = {
         "status": "initialized",
         "job_id": job_id,
@@ -3511,12 +3567,14 @@ def cmd_compose_prompt(a) -> int:
 
 
 def _stop_prior_generation_fg_tracer(a) -> dict | None:
-    """auto on a re-used job dir: stop the tracer the earlier generation recorded in its job.json (before init
-    sets its relay dir aside) so it neither keeps running nor duplicates this run's tracer."""
+    """init / auto on a re-used job dir: stop the tracer the earlier generation recorded in its job.json (before
+    init sets its relay dir aside) so it neither keeps running nor duplicates this run's tracer."""
     if not getattr(a, "job", None):
         return None
     try:
-        job_dir = resolve_job_dir(a.job, must_exist=False)
+        # silently: a refused job dir is refused (and reported once) by init's own allocation right after this
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            job_dir = resolve_job_dir(a.job, must_exist=False)
     except SystemExit:
         return None
     old = read_json_safe(job_dir / "job.json") if job_dir.is_dir() else None
@@ -3617,10 +3675,14 @@ def run_cmd_auto(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
-    if started is None and res_now is None and getattr(a, "no_wait", False):
-        # no worker recorded and no result: nothing will write this seq's result.json - stop the tracer now
+    if started is None and res_now is None:
+        # X2-B-5: no worker recorded and no result (agy failed): nothing will write this seq's result.json, with or
+        # without --no-wait - stop and enforce the tracer now and fail the step instead of polling to STREAM_TIMEOUT
         fg = stop_fg_tracer(fg_handle)
         _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
+        fail_job(job_dir, job, {"step": "auto", "seq": seq}, "RELAY_NO_WORKER",
+                 f"the auto relay started no research worker and wrote no result (agy exit code {rc})", 2,
+                 agy_rc=rc, foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
     job["status"] = "running"
     for stale in ("error_code", "error_message"):
         job.pop(stale, None)

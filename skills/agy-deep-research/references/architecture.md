@@ -71,7 +71,7 @@ Pg?(c.error("security",_g,`(switch: --${Pg})`),Dt(),h.app.exit(1)):Rb();
 `agy_task.py run --deep-research -w <job_dir>` runs agy under `confine_hook.py`:
 
 - **Reads**: only `<job_dir>` and the deep-research skill dir (`AGY_CONFINE_DR_DIR`). Elsewhere denied (`rule: "path"`).
-- **Writes**: only `<job_dir>`. Caller control files (`relay/request.json`, `prompt.md`, `goal.md`, `feedback_*.md`, `relay/result.json`, `relay/started.json`) are denied (`rule: "protected"`).
+- **Writes**: only `<job_dir>`. Caller control files (`prompt.md`, `goal.md`, `feedback_*.md`, `job.json`, and every path under `relay/`, including the staged reports `relay/report_<seq>.md`, `relay/conversation.json` and `relay/progress.jsonl`) are denied (`rule: "protected"`).
 - **Shell**: only a plain Python invocation of `relay_step.py --job <job_dir>` or `patch_gemini_app.py`, with Python flags from `-u -B -E -s -S -O -OO`. Chaining, redirection, backticks, subshells, `python -c` / `-m` are denied (`rule: "shell"`).
 - **Browser and MCP tools**: denied (`rule: "tool"`).
 

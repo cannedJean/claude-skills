@@ -1541,7 +1541,9 @@ class OrchestratorTracerTests(unittest.TestCase):
 
     def test_r12_auto_on_a_reused_job_stops_the_earlier_generations_tracer(self):
         stop = os.path.join(ft.tool_fg_dir(), "stop_gen1")
-        self.write_job(status="running", seq=1, fg_tracer={
+        # the earlier generation's worker (4242) is known and gone (X2-B deferred minor: with no worker pid at all, a
+        # "running" job is refused with JOB_WORKER_RUNNING instead)
+        self.write_job(status="running", seq=1, worker_pid=4242, fg_tracer={
             "seq": 1, "run_id": "gen1", "path": str(self.relay / dr.FG_JSONL), "pid": 4321, "created": 5,
             "detached_worker": True, "stop_file": stop, "started": True, "reason": None})
         alive = {4321}

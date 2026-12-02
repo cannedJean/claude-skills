@@ -411,6 +411,10 @@ def _profile_differs(parent: ProcInfo, child: ProcInfo) -> bool:
     return _canon(a) != _canon(b)
 
 
+STATE_REPLACE_TRIES = 20      # X2-B-14: fg_tracer may hold host.json open for a moment (no FILE_SHARE_DELETE)
+STATE_REPLACE_WAIT_S = 0.025
+
+
 def _write_json_atomic(path: str, data: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
@@ -418,7 +422,19 @@ def _write_json_atomic(path: str, data: dict) -> None:
         json.dump(data, fh, ensure_ascii=False, sort_keys=True)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        for attempt in range(STATE_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == STATE_REPLACE_TRIES - 1:
+                    raise
+                time.sleep(STATE_REPLACE_WAIT_S)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _same_process(rec: Optional[dict], pid: Optional[int], created: Optional[float]) -> bool:
@@ -591,9 +607,12 @@ class Host:
         except OSError:
             pass
 
-    def _clear_state(self, browser_pid: Optional[int]) -> None:
+    def _clear_state(self, browser_pid: Optional[int], browser_created: Optional[float] = None) -> None:
+        """Remove host.json when it records this browser process: same pid and, when known, the same creation time
+        (X2-B-14: a reused pid is another process)."""
         rec = self.load_state()
-        if rec is not None and browser_pid is not None and rec.get("browser_pid") == browser_pid:
+        if rec is not None and browser_pid is not None and rec.get("browser_pid") == browser_pid and (
+                browser_created is None or _same_process(rec, browser_pid, browser_created)):
             try:
                 os.remove(self.cfg.state_path)
             except OSError:
@@ -683,6 +702,14 @@ class Host:
         cmd = build_launch_command(cfg.stub, cfg.profile_dir, list(cfg.flags))
         before = self.os.local_state_mtime(cfg.profile_dir)
         t0 = self._launch(cmd, "D2")
+        try:
+            return self._poll_d2(cfg, before, t0)
+        except BaseException:   # X2-B-9: no stale pending_launch, no held desktop handle after a failed poll
+            self._clear_pending_launch()
+            self.os.release_desktops()
+            raise
+
+    def _poll_d2(self, cfg: "HostConfig", before, t0: float) -> Tuple[str, Optional[ProcInfo]]:
         seen: set = set()
         while True:
             byid = self._procs()
@@ -710,13 +737,21 @@ class Host:
     def _launch_d1(self, reason: Optional[str]) -> HostSession:
         cfg = self.cfg
         t0 = self._launch(build_launch_command(cfg.stub, None, []), "D1")
-        while True:
-            found = self._instance_on_desktop(self._procs())
-            if found is not None and found[0] == "D1":
-                return self._session("D1", found[1], reason)
-            if cfg.clock() - t0 >= START_TIMEOUT_S:
-                raise self._fail("HOST_START_TIMEOUT", "Gemini did not start in time")
-            cfg.sleep(cfg.poll_s)
+        try:
+            while True:
+                found = self._instance_on_desktop(self._procs())
+                if found is not None and found[0] == "D1":
+                    break
+                if cfg.clock() - t0 >= START_TIMEOUT_S:
+                    raise self._fail("HOST_START_TIMEOUT", "Gemini did not start in time")
+                cfg.sleep(cfg.poll_s)
+        except HostError:
+            raise   # _fail already cleared pending_launch and released the desktops
+        except BaseException:   # X2-B-9: no stale pending_launch, no held desktop handle after a failed poll
+            self._clear_pending_launch()
+            self.os.release_desktops()
+            raise
+        return self._session("D1", found[1], reason)
 
     # --- inventory -------------------------------------------------------------------------------------------------
     def instances(self, active_jobs: Iterable[str] = ()) -> List[InstanceInfo]:
@@ -777,11 +812,12 @@ class Host:
         our tree, re-verified at every step (same pid and creation time, still ours). Releases held desktop
         handles; removes host.json when it described the closed instance."""
         try:
+            live = self._procs().get(target.browser_pid) if target.browser_pid is not None else None
             res = self._close(target, quit_via_menu)
         finally:
             self.os.release_desktops()
         if res.remaining == 0:
-            self._clear_state(target.browser_pid)
+            self._clear_state(target.browser_pid, live.created if live is not None else None)
         return res
 
     def _close(self, target: Union[HostSession, InstanceInfo], quit_via_menu: QuitViaMenu) -> CloseResult:
