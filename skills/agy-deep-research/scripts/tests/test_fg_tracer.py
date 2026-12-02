@@ -1431,14 +1431,15 @@ class OrchestratorTracerTests(unittest.TestCase):
         relay.assert_not_called()
 
     def test_r4_a_recorded_violation_is_never_cleared(self):
-        self.write_job(status="initialized", seq=0, foreground_invariant_violated=True)
-        popen, _ = self.make_fg_popen(self._ok_records)
-        with mock.patch.object(dr, "invoke_agy_relay", side_effect=self._fake_plan_relay):
-            rc, res, _, _ = self.run_dr(["plan", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
-        self.assertEqual(rc, 0, res)
-        self.assertFalse(res["foreground_invariant_violated"])   # this step's own trace is clean
-        job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+        # (since review round 1 a violated job also refuses every later step: see the test_i1_* tests)
+        job = {"foreground_invariant_violated": True}
+        dr._attach_fg(job, {"measured": True, "violated": False})
         self.assertTrue(job["foreground_invariant_violated"])
+        out = {}
+        dr._attach_fg(out, {"measured": True, "violated": False}, job)
+        self.assertTrue(out["foreground_invariant_violated"])
+        dr._attach_fg(out := {}, {"measured": True, "violated": False}, {"foreground_invariant_violated": False})
+        self.assertFalse(out["foreground_invariant_violated"])
 
     def test_r12_running_tracer_of_an_earlier_seq_is_stopped_and_recorded(self):
         stop = os.path.join(ft.tool_fg_dir(), "stop_prev")
@@ -1470,11 +1471,14 @@ class OrchestratorTracerTests(unittest.TestCase):
         self.assertTrue(touched)                       # the stop file was written first
         kill.assert_called_once_with(4321, 77)         # then killed (verified by creation time) after the wait
         self.assertFalse(os.path.exists(stop))
-        self.assertEqual(len(calls), 1)                # and only then the step's own tracer
-        self.assertEqual(rc, 0, res)                   # an earlier seq is recorded, not enforced on this step
+        # an earlier seq's trace is recorded on the job; its violation makes the job spent (review round 1, I1):
+        # the step refuses before its own tracer or relay
+        self.assertEqual((rc, res["code"]), (2, "FOREGROUND_INVARIANT_VIOLATED"), res)
+        self.assertEqual(calls, [])
         job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
         self.assertTrue(job["foreground_invariant_violated"])
         self.assertTrue(job["foreground_invariant_previous"]["violated"])
+        self.assertTrue(job["fg_tracer"]["settled"])
 
     def test_r12_running_tracer_of_the_current_seq_is_enforced(self):
         self._plan_ready(seq=2, fg_tracer={"seq": 2, "run_id": "cur", "path": str(self.relay / dr.FG_JSONL),
@@ -1563,6 +1567,228 @@ class OrchestratorTracerTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertTrue(wrote_stop)
         self.assertEqual(len(calls), 1)
+
+    # --- B5 fix 2, review round 1 ----------------------------------------------------------------------------------
+    def _refused(self, res, rc, code="FOREGROUND_INVARIANT_VIOLATED"):
+        self.assertEqual((rc, res["code"], res["exit_code"]), (2, code, 2), res)
+
+    def test_i1_second_collect_after_a_case3_violation_is_refused(self):
+        self._dead_worker_job([{"event": "start", "run": "prev"},
+                               {"event": "end", "run": "prev", "reason": "stop_file", "violated": True, "samples": 5,
+                                "ours": {"foreground_events": 1, "visible_window_samples": 0}}])
+        popen, calls = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", return_value=False), \
+                mock.patch.object(dr, "invoke_agy_relay", side_effect=self._fake_report_relay) as relay:
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+            self._refused(res, rc)
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        self._refused(res, rc)
+        self.assertIn("new job", res["hint"])
+        relay.assert_not_called()
+        self.assertEqual(calls, [])
+        self.assertFalse((self.job_dir / "report.md").exists())
+        job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(job["seq"], 2)
+        self.assertTrue(job["foreground_invariant_violated"])
+
+    def test_i1_every_step_on_a_violated_job_is_refused_before_relay_and_tracer(self):
+        url = "https://gemini.google.com/app/abc123"
+        cases = (
+            ("plan", dict(status="plan_ready", seq=1), ["plan", "--job", "j1"]),
+            ("edit", dict(status="plan_ready", seq=1, url=url, latest_plan="1. x", plan_count=1, plan_iterations=1),
+             ["edit", "--job", "j1", "--feedback", "Add Zab comparison."]),
+            ("approve", dict(status="plan_ready", seq=1, url=url, latest_plan="1. x", plan_count=1,
+                             plan_iterations=1), self.APPROVE),
+            ("collect case 3", dict(status="error", seq=2, url=url, latest_plan="1. x", plan_count=1,
+                                    plan_iterations=1), ["collect", "--job", "j1"]),
+            ("collect case 1", dict(status="running", seq=2, url=url, latest_plan="1. x", plan_count=1,
+                                    plan_iterations=1), ["collect", "--job", "j1"]),
+            ("auto", dict(status="error", seq=1), ["auto", "--job", "j1", "--prompt",
+                                                    "Analyze distributed consensus protocols.", "--goal",
+                                                    "Compare Raft and Paxos throughput and latency."]),
+        )
+        for name, fields, argv in cases:
+            with self.subTest(step=name):
+                self.write_job(foreground_invariant_violated=True, **fields)
+                (self.relay / "result.json").unlink(missing_ok=True)
+                (self.relay / "started.json").unlink(missing_ok=True)
+                if name == "collect case 1":
+                    self._fake_report_relay(self.job_dir, "approve", 2)
+                    (self.relay / "started.json").unlink(missing_ok=True)
+                popen, calls = self.make_fg_popen(self._ok_records)
+                with mock.patch.object(dr, "pid_alive", return_value=False), \
+                        mock.patch.object(dr, "invoke_agy_relay") as relay:
+                    rc, res, _, _ = self.run_dr(argv, platform="win32", sandbox=False, fg_popen=popen)
+                self._refused(res, rc)
+                relay.assert_not_called()
+                self.assertEqual(calls, [])
+                job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(job["seq"], fields["seq"])
+                self.assertTrue(job["foreground_invariant_violated"])
+                self.assertFalse((self.job_dir / "report.md").exists())
+
+    def test_i1_violated_job_is_refused_in_the_sandbox_too(self):
+        self.write_job(status="initialized", seq=0, foreground_invariant_violated=True)
+        with mock.patch.object(dr, "invoke_agy_relay") as relay:
+            rc, res, _, _ = self.run_dr(["plan", "--job", "j1"], platform="win32", sandbox=True)
+        self._refused(res, rc)
+        relay.assert_not_called()
+
+    def test_i1_summary_and_meta_carry_the_sticky_flag(self):
+        self.write_job(status="running", seq=2, url="https://gemini.google.com/app/abc123", latest_plan="1. x",
+                       plan_count=1, plan_iterations=1, foreground_invariant_violated=True)
+        job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+        _, _, res = self._fake_report_relay(self.job_dir, "approve", 2)
+        clean = {"measured": True, "violated": False, "reason": "stop_file", "samples": 3}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = dr.finalize_completed_report(self.job_dir, job, res, self.job_dir / "report.md", fg=clean,
+                                              a=mock.Mock(_sandbox=True, _platform="win32"))
+        self.assertEqual(rc, 0)
+        summary = json.loads(out.getvalue())
+        self.assertTrue(summary["foreground_invariant_violated"])
+        meta = json.loads(Path(summary["meta_file"]).read_text(encoding="utf-8"))
+        self.assertTrue(meta["foreground_invariant_violated"])
+
+    def _live_worker_job(self, **fields):
+        self.write_job(status="running", seq=2, url="https://gemini.google.com/app/abc123", latest_plan="1. x",
+                       plan_count=1, plan_iterations=1, approval_reason="Plan covers Raft and Paxos.",
+                       fg_tracer={"seq": 2, "run_id": "live", "path": str(self.relay / dr.FG_JSONL), "pid": 5151,
+                                  "created": 9, "detached_worker": True,
+                                  "stop_file": os.path.join(ft.tool_fg_dir(), "stop_live"), "started": True,
+                                  "reason": None}, **fields)
+        dr.write_json_atomic(self.relay / "started.json", {"relay_version": 2, "step": "approve", "seq": 2,
+                                                            "status": "started", "worker_pid": 4242})
+
+    def _assert_untouched(self, before, calls, relay, kill):
+        self.assertEqual(json.loads((self.job_dir / "job.json").read_text(encoding="utf-8")), before)
+        self.assertEqual(calls, [])
+        relay.assert_not_called()
+        kill.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(ft.tool_fg_dir(), "stop_live")))
+        self.assertTrue((self.relay / "started.json").exists())
+
+    def test_i2_plan_while_the_detached_worker_runs_is_refused(self):
+        self._live_worker_job()
+        before = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+        popen, calls = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", side_effect=lambda pid: int(pid) in (4242, 5151)), \
+                mock.patch.object(dr, "_kill_tracer_pid") as kill, \
+                mock.patch.object(dr, "invoke_agy_relay") as relay:
+            rc, res, _, _ = self.run_dr(["plan", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        self._refused(res, rc, "JOB_WORKER_RUNNING")
+        self.assertIn("collect", res["hint"])
+        self._assert_untouched(before, calls, relay, kill)
+
+    def test_i2_worker_pid_falls_back_to_the_job_record(self):
+        self._live_worker_job(worker_pid=4343)
+        (self.relay / "started.json").unlink()
+        popen, calls = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", side_effect=lambda pid: int(pid) == 4343), \
+                mock.patch.object(dr, "invoke_agy_relay") as relay:
+            rc, res, _, _ = self.run_dr(["plan", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        self._refused(res, rc, "JOB_WORKER_RUNNING")
+        relay.assert_not_called()
+        self.assertEqual(calls, [])
+
+    def test_i2_auto_on_a_reused_dir_while_its_worker_runs_is_refused(self):
+        self._live_worker_job()
+        before = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+        popen, calls = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", side_effect=lambda pid: int(pid) in (4242, 5151)), \
+                mock.patch.object(dr, "_kill_tracer_pid") as kill, \
+                mock.patch.object(dr, "invoke_agy_relay") as relay:
+            rc, res, _, _ = self.run_dr(["auto", "--job", "j1", "--prompt", "Analyze distributed consensus protocols.",
+                                         "--goal", "Compare Raft and Paxos throughput and latency."],
+                                        platform="win32", sandbox=False, fg_popen=popen)
+        self._refused(res, rc, "JOB_WORKER_RUNNING")
+        self._assert_untouched(before, calls, relay, kill)
+        self.assertEqual([n for n in os.listdir(self.job_dir) if n.startswith("relay.prev-")], [])
+
+    def test_i2_collect_still_streams_the_running_worker(self):
+        self._live_worker_job()
+        alive = {4242, 5151}
+
+        def finish(*_a):
+            self._fake_report_relay(self.job_dir, "approve", 2)
+            self.write_lines([{"event": "end", "run": "live", "reason": "stop_file", "violated": False,
+                               "samples": 5, "ours": {"foreground_events": 0, "visible_window_samples": 0}}])
+            alive.clear()
+
+        with mock.patch.object(dr, "pid_alive", side_effect=lambda pid: int(pid) in alive), \
+                mock.patch.object(dr.time, "sleep", side_effect=finish):
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False)
+        self.assertEqual((rc, res["status"]), (0, "completed"), res)
+
+    def test_m1_tool_fg_dir_inside_the_job_dir_is_no_tool_dir(self):
+        popen, calls = self.make_fg_popen(write_start=True)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.job_dir)}):
+            fg_dir = ft.tool_fg_dir()
+            self.assertTrue(ft._inside_dir(str(self.job_dir), fg_dir))
+            h = dr.start_fg_tracer(self.job, str(self.relay), "m1", 100, seq=1, detached_worker=True,
+                                   platform="win32", sandbox=False, popen=popen)
+            self.assertIsNone(ft.stop_file_kind(self.job, os.path.join(fg_dir, "stop_m1")))
+            self.assertEqual(ft.main(["--job", self.job, "--stop-file", os.path.join(fg_dir, "stop_m1"),
+                                      "--run-id", "m1", "--max-s", "1"],
+                                     parts_factory=lambda: (FakeFg(), lambda: [])), 5)
+        self.assertEqual((h["reason"], h["stop_file"], calls), ("no_tool_dir", None, []))
+        self.assertFalse(dr.stop_fg_tracer(h)["measured"])
+
+    def test_m2_no_wait_without_worker_or_result_stops_the_detached_tracer(self):
+        def nothing(job_dir, step, seq, *_a, **_kw):
+            return 3, {}, None
+
+        for name, setup, argv in (
+                ("approve", lambda: self._plan_ready(seq=1), self.APPROVE + ["--no-wait"]),
+                ("auto", lambda: None, ["auto", "--job", "j1", "--prompt", "Analyze distributed consensus protocols.",
+                                        "--goal", "Compare Raft and Paxos throughput and latency.", "--no-wait"])):
+            with self.subTest(step=name):
+                setup()
+                (self.relay / "result.json").unlink(missing_ok=True)
+                (self.relay / "started.json").unlink(missing_ok=True)
+                procs = []
+
+                def popen(argv_, **kw):
+                    run_id = argv_[argv_.index("--run-id") + 1]
+                    self.write_lines([{"event": "start", "run": run_id}])
+                    procs.append(FakeProc())
+                    return procs[-1]
+
+                with mock.patch.object(dr, "invoke_agy_relay", side_effect=nothing):
+                    self.run_dr(argv, platform="win32", sandbox=False, fg_popen=popen)
+                self.assertEqual(len(procs), 1)
+                self.assertGreaterEqual(getattr(procs[0], "waited", 0), 1)
+                job = json.loads((self.job_dir / "job.json").read_text(encoding="utf-8"))
+                self.assertTrue(job["fg_tracer"]["settled"])
+
+    def test_m3_win32_helper_declares_handle_types(self):
+        import ctypes
+        import ctypes.wintypes as wt
+        fns = {}
+
+        class Fn:
+            def __init__(self, name):
+                self.name, self.restype, self.argtypes = name, None, None
+
+            def __call__(self, *a):
+                return 0   # OpenProcess fails: nothing else is called
+
+        class K32:
+            def __getattr__(self, name):
+                return fns.setdefault(name, Fn(name))
+
+        with mock.patch.dict(os.environ, {"AGY_DR_TEST_SANDBOX": "0"}), \
+                mock.patch.object(dr, "IS_WINDOWS", True), \
+                mock.patch.object(ctypes, "WinDLL", return_value=K32()) as windll:
+            self.assertIsNone(dr._fg_proc_created(1234))
+            self.assertFalse(dr._kill_tracer_pid(1234, 99))
+        self.assertEqual(windll.call_args.args[0], "kernel32")
+        self.assertTrue(windll.call_args.kwargs.get("use_last_error"))
+        self.assertIs(fns["OpenProcess"].restype, wt.HANDLE)
+        self.assertEqual(fns["OpenProcess"].argtypes, [wt.DWORD, wt.BOOL, wt.DWORD])
+        self.assertEqual(fns["GetProcessTimes"].argtypes[0], wt.HANDLE)
+        self.assertEqual(fns["TerminateProcess"].argtypes, [wt.HANDLE, wt.UINT])
+        self.assertEqual(fns["CloseHandle"].argtypes, [wt.HANDLE])
 
 if __name__ == "__main__":
     unittest.main()

@@ -1916,24 +1916,46 @@ def fg_summary_from_lines(lines: list[dict]) -> dict:
     }
 
 
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED = 0x1000
+
+
+def _fg_win32_process(pid, access: int, act=None):
+    """Open `pid` with `access` (kernel32 via WinDLL with explicit HANDLE / BOOL / FILETIME types: no 64-bit handle
+    truncation), read its creation time and, when `act(k32, handle, created)` is given, return what it returns;
+    otherwise return the creation time (FILETIME as an int). None when the process cannot be opened or read.
+    Never called off Windows or inside the test sandbox."""
+    import ctypes
+    import ctypes.wintypes as wt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.GetProcessTimes.restype = wt.BOOL
+    k32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+    k32.TerminateProcess.restype = wt.BOOL
+    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    k32.CloseHandle.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    h = k32.OpenProcess(access, False, int(pid))
+    if not h:
+        return None
+    try:
+        t = [wt.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+            return None
+        created = (int(t[0].dwHighDateTime) << 32) | int(t[0].dwLowDateTime)
+        return created if act is None else act(k32, h, created)
+    finally:
+        k32.CloseHandle(h)
+
+
 def _fg_proc_created(pid) -> int | None:
     """Creation time (FILETIME) of `pid`, to recognise our tracer again before a kill; None off Windows or in the
     test sandbox (no real process is ever opened there)."""
     if os.environ.get("AGY_DR_TEST_SANDBOX") == "1" or not IS_WINDOWS:
         return None
     try:
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        h = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return None
-        try:
-            t = [ctypes.c_ulonglong() for _ in range(4)]
-            if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
-                return None
-            return int(t[0].value)
-        finally:
-            k32.CloseHandle(h)
+        return _fg_win32_process(pid, _PROCESS_QUERY_LIMITED)
     except Exception:  # noqa: BLE001 - unknown: the tracer is then never killed by pid
         return None
 
@@ -1943,19 +1965,11 @@ def _kill_tracer_pid(pid, created) -> bool:
     never touched). False when it cannot be verified (no creation time recorded, off Windows, test sandbox)."""
     if created is None or os.environ.get("AGY_DR_TEST_SANDBOX") == "1" or not IS_WINDOWS:
         return False
+
+    def terminate(k32, h, got):
+        return got == int(created) and bool(k32.TerminateProcess(h, 1))
     try:
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        h = k32.OpenProcess(0x0001 | 0x1000, False, int(pid))   # PROCESS_TERMINATE | QUERY_LIMITED_INFORMATION
-        if not h:
-            return False
-        try:
-            t = [ctypes.c_ulonglong() for _ in range(4)]
-            if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)) or int(t[0].value) != int(created):
-                return False
-            return bool(k32.TerminateProcess(h, 1))
-        finally:
-            k32.CloseHandle(h)
+        return bool(_fg_win32_process(pid, _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED, terminate))
     except Exception:  # noqa: BLE001
         return False
 
@@ -1986,11 +2000,17 @@ def start_fg_tracer(
         raise ValueError("a detached-worker tracer needs the step's seq")
     job_str = str(Path(job).resolve())
     relay_str = str(Path(relay_dir).resolve())
-    try:
-        stop_file = os.path.join(fg_tracer.tool_fg_dir(), f"stop_{run_id}") if detached_worker else None
-        no_tool_dir = False
-    except ValueError:   # LOCALAPPDATA unset: no place out of agy's reach for the stop file
-        stop_file, no_tool_dir = None, True
+    stop_file, no_tool_dir = None, False
+    if detached_worker:
+        try:
+            fg_dir = fg_tracer.tool_fg_dir()
+        except ValueError:   # LOCALAPPDATA unset: no place out of agy's reach for the stop file
+            fg_dir = None
+        # inside (or equal to) the job dir agy could write the stop file: that is no tool dir either
+        if fg_dir is None or fg_tracer._same_path(fg_dir, job_str) or fg_tracer._inside_dir(job_str, fg_dir):
+            no_tool_dir = True
+        else:
+            stop_file = os.path.join(fg_dir, f"stop_{run_id}")
     h: dict = {
         "run_id": run_id,
         "path": os.path.join(relay_str, FG_JSONL),
@@ -2160,12 +2180,14 @@ def _saved_fg_handle(job: dict) -> dict | None:
     return None
 
 
-def _attach_fg(target: dict | None, fg: dict) -> None:
-    """A violation already recorded on `target` (the job) is never cleared by a later trace."""
+def _attach_fg(target: dict | None, fg: dict, job: dict | None = None) -> None:
+    """A violation already recorded on `target` (the job) - or on `job`, for an output written for that job
+    (summary, .meta.json) - is never cleared by a later trace."""
     if isinstance(target, dict):
         target["foreground_invariant"] = fg
         target["foreground_invariant_violated"] = bool(fg.get("violated")) or \
-            bool(target.get("foreground_invariant_violated"))
+            bool(target.get("foreground_invariant_violated")) or \
+            bool(isinstance(job, dict) and job.get("foreground_invariant_violated"))
 
 
 def _persist_fg_on_result(job_dir: Path, res: dict | None) -> None:
@@ -2228,6 +2250,36 @@ def _enforce_fg_invariant(
         )
 
 
+def _fg_record_to_settle(rec) -> bool:
+    """A job['fg_tracer'] record that may still have a tracer to stop and a trace to merge."""
+    return isinstance(rec, dict) and not rec.get("settled") and bool(rec.get("run_id")) and bool(rec.get("path"))
+
+
+def _refuse_if_worker_running(job_dir: Path, job: dict | None, rec: dict) -> None:
+    """A detached-worker trace whose worker still runs is measuring that worker: stopping it would leave the
+    worker unmeasured. Refuse with JOB_WORKER_RUNNING (nothing stopped, nothing started, no seq bump)."""
+    if not rec.get("detached_worker"):
+        return
+    started = read_json_safe(job_dir / "relay" / "started.json") or {}
+    pid = (started.get("worker_pid") or started.get("pid")) if isinstance(started, dict) else None
+    pid = pid or (job or {}).get("worker_pid")
+    if pid and pid_alive(pid):
+        die(f"the detached research worker of this job (pid {pid}) is still running", 2, code="JOB_WORKER_RUNNING",
+            job_id=(job or {}).get("job_id") or job_dir.name, worker_pid=pid,
+            hint="wait for it to finish or run `collect` (it streams the running worker); nothing was changed")
+
+
+def _refuse_if_fg_violated(job_dir: Path, job: dict) -> None:
+    """A job whose foreground invariant was violated is spent: every later step refuses before any relay or
+    tracer starts."""
+    if job.get("foreground_invariant_violated"):
+        die("this job's foreground invariant (R6) was violated in an earlier step; it runs no further steps", 2,
+            code="FOREGROUND_INVARIANT_VIOLATED", job_id=job.get("job_id") or job_dir.name,
+            foreground_invariant=job.get("foreground_invariant"), foreground_invariant_violated=True,
+            hint="the job's results are not used; once the cause is known, start a new job (init or auto with a "
+                 "new job id)")
+
+
 def _settle_previous_fg_tracer(job_dir: Path, job: dict, a=None, *, status: str | None = None) -> dict | None:
     """Before a job step starts its own tracer: stop the tracer recorded in job['fg_tracer'], whatever
     its seq - stop file, wait, then a verified kill - so no orphan or duplicate tracer keeps running. Its trace is
@@ -2235,8 +2287,9 @@ def _settle_previous_fg_tracer(job_dir: Path, job: dict, a=None, *, status: str 
     sandbox, an unmeasured trace fails the job here exactly as it would have at the end of that step); otherwise it
     is recorded on the job (`foreground_invariant_previous`, a violation is never cleared)."""
     rec = job.get("fg_tracer")
-    if not isinstance(rec, dict) or rec.get("settled") or not rec.get("run_id") or not rec.get("path"):
+    if not _fg_record_to_settle(rec):
         return None
+    _refuse_if_worker_running(job_dir, job, rec)
     current = rec.get("seq") == job.get("seq")
     fg = stop_fg_tracer(rec)
     rec["settled"] = True
@@ -2247,6 +2300,7 @@ def _settle_previous_fg_tracer(job_dir: Path, job: dict, a=None, *, status: str 
         if fg.get("violated"):
             job["foreground_invariant_violated"] = True
     save_job(job_dir, job)
+    _refuse_if_fg_violated(job_dir, job)   # an earlier step's violation found only now: the job is spent
     return fg
 
 
@@ -2511,7 +2565,7 @@ def write_output_meta(
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     }
     if fg is not None:
-        _attach_fg(meta, fg)
+        _attach_fg(meta, fg, job)
     write_json_atomic(meta_path, meta)
     return meta_path
 
@@ -2638,7 +2692,7 @@ def finalize_completed_report(
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     }
-    _attach_fg(summary, fg)
+    _attach_fg(summary, fg, job)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
@@ -2651,6 +2705,7 @@ def cmd_plan(a) -> int:
     job_dir = resolve_job_dir(a.job, must_exist=True)
     enforce_pre_plan_gate(job_dir, strict_xml=bool(getattr(a, "strict_xml", False)))
     job = load_job(job_dir)
+    _refuse_if_fg_violated(job_dir, job)
     _sync_job_model_settings(job, a)
     _settle_previous_fg_tracer(job_dir, job, a)
 
@@ -2749,7 +2804,7 @@ def cmd_plan(a) -> int:
         "plan_file": str(plan_file),
         "plan": plan_text,
     }
-    _attach_fg(out, fg)
+    _attach_fg(out, fg, job)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
@@ -2758,6 +2813,7 @@ def cmd_edit(a) -> int:
     job_dir = resolve_job_dir(a.job, must_exist=True)
     enforce_pre_plan_gate(job_dir)
     job = load_job(job_dir)
+    _refuse_if_fg_violated(job_dir, job)
     if job.get("status") not in ("plan_ready", "plan_revised"):
         die(
             f"cannot edit plan when job status is {job.get('status')!r} (must be 'plan_ready' or 'plan_revised')",
@@ -2868,7 +2924,7 @@ def cmd_edit(a) -> int:
         "plan_file": str(plan_file),
         "plan": plan_text,
     }
-    _attach_fg(out, fg)
+    _attach_fg(out, fg, job)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
@@ -2876,6 +2932,7 @@ def cmd_edit(a) -> int:
 def cmd_approve(a) -> int:
     job_dir = resolve_job_dir(a.job, must_exist=True)
     job = load_job(job_dir)
+    _refuse_if_fg_violated(job_dir, job)
     clean_reason = enforce_approval_gate(job_dir, job, a.reason)
     _sync_job_model_settings(job, a)
     resume_url = require_conversation_url(job, "approve")
@@ -2950,6 +3007,10 @@ def cmd_approve(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
+    if started is None and res_now is None and getattr(a, "no_wait", False):
+        # no worker recorded and no result: nothing will write this seq's result.json - stop the tracer now
+        fg = stop_fg_tracer(fg_handle)
+        _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
     job["status"] = "running"
     for stale in ("error_code", "error_message"):
         job.pop(stale, None)
@@ -3125,6 +3186,7 @@ def cmd_status(a) -> int:
 def cmd_collect(a) -> int:
     job_dir = resolve_job_dir(a.job, must_exist=True)
     job = load_job(job_dir)
+    _refuse_if_fg_violated(job_dir, job)   # all cases (0-3): a violated job is spent
     _sync_job_model_settings(job, a)
     out_path = Path(a.out).expanduser().resolve() if getattr(a, "out", None) else Path(job.get("out_path") or (job_dir / "report.md")).resolve()
     timeout_sec = resolve_effective_timeout(getattr(a, "timeout", None), job.get("gemini_model", DEFAULT_GEMINI_MODEL))
@@ -3375,19 +3437,26 @@ def _stop_prior_generation_fg_tracer(a) -> dict | None:
     except SystemExit:
         return None
     old = read_json_safe(job_dir / "job.json") if job_dir.is_dir() else None
-    rec = old.get("fg_tracer") if isinstance(old, dict) else None
-    if not isinstance(rec, dict) or rec.get("settled") or not rec.get("run_id") or not rec.get("path"):
+    if not isinstance(old, dict):
         return None
-    return stop_fg_tracer(rec)
+    _refuse_if_fg_violated(job_dir, old)
+    rec = old.get("fg_tracer")
+    if not _fg_record_to_settle(rec):
+        return None
+    _refuse_if_worker_running(job_dir, old, rec)
+    fg = stop_fg_tracer(rec)
+    if fg.get("violated"):   # the earlier generation's job is spent: record it there and refuse
+        _attach_fg(old, fg)
+        save_job(job_dir, old)
+        _refuse_if_fg_violated(job_dir, old)
+    return fg
 
 
 def run_cmd_auto(a) -> int:
     prior_fg = _stop_prior_generation_fg_tracer(a)
     job_id, job_dir, job = _init_job_internal(a)
-    if prior_fg is not None:   # recorded on the new generation; a violation is never cleared
+    if prior_fg is not None:   # recorded on the new generation (a violated one was refused above)
         job["foreground_invariant_previous"] = prior_fg
-        if prior_fg.get("violated"):
-            job["foreground_invariant_violated"] = True
         save_job(job_dir, job)
     if str(job.get("gemini_model", "")).lower() == "argon":
         log(
@@ -3465,6 +3534,10 @@ def run_cmd_auto(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
+    if started is None and res_now is None and getattr(a, "no_wait", False):
+        # no worker recorded and no result: nothing will write this seq's result.json - stop the tracer now
+        fg = stop_fg_tracer(fg_handle)
+        _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
     job["status"] = "running"
     for stale in ("error_code", "error_message"):
         job.pop(stale, None)

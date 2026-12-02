@@ -609,6 +609,8 @@ def stop_file_kind(job: str, path: str) -> Optional[str]:
         fg_dir = tool_fg_dir()
     except ValueError:   # LOCALAPPDATA unset: no tool fg dir, nothing but result.json can stop the tracer
         return None
+    if _same_path(fg_dir, job) or _inside_dir(job, fg_dir):   # agy could write there: no tool fg dir
+        return None
     if _inside_dir(fg_dir, path):
         return "fg"
     return None
