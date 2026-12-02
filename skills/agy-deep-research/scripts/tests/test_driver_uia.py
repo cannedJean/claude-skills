@@ -334,8 +334,9 @@ class ProbeStepTests(DriverHarness):
         rc, out, err = self.probe(tree)
         self.assertEqual(rc, 0, (out, err))
         info = self.last_json(out)
-        self.assertEqual(info, {"start_enabled": True, "plan_cards": 1, "url": BOUND})
+        self.assertEqual(info, {"start_enabled": True, "plan_cards": 1, "research_started": False, "url": BOUND})
         self.assertIs(type(info["start_enabled"]), bool)
+        self.assertIs(type(info["research_started"]), bool)
         self.assertIs(type(info["plan_cards"]), int)
         self.assertEqual(tree.actions, [])  # read-only
         done = subprocess.CompletedProcess([], rc, stdout=out, stderr=err)

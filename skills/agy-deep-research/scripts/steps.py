@@ -38,10 +38,11 @@ Rules (spec section 11, Task 8 rulings):
 - Polling interval = max(cfg.poll_min_s, 2 x duration of the last snapshot).
 - Every StepError.details and every returned value has passed privacy.scrub.
 - approve (spec 11-9, 23): binds the job URL (with privacy allow-list check, else UNEXPECTED_SURFACE), refuses when
-  research already started (stop_response, a research status, the done phrase, a report control, or any turn after
-  the newest card turn: ALREADY_STARTED, never a second Invoke) and when the newest plan-control turn is not the
-  newest card with an ENABLED plan_start, has a running countdown, or the plan-control turn count is not the reviewed
-  one (PLAN_CARD_STALE). Then one Invoke of that start (no retry, `before_invoke` runs right before it) and a progress
+  research already started (stop_response, a research status, the done phrase or a report control: ALREADY_STARTED,
+  never a second Invoke), when any turn follows the newest plan-control turn without such a signal (the edit
+  fallback's canned turn, an error turn: PLAN_CARD_STALE reason turn_after_card - a start through that turn is
+  unmeasured, so never) and when the newest plan-control turn is not the newest card with an ENABLED plan_start, has
+  a running countdown, or the plan-control turn count is not the reviewed one (PLAN_CARD_STALE). Then one Invoke of that start (no retry, `before_invoke` runs right before it) and a progress
   signal within approve_verify_s (else RESEARCH_NOT_STARTED).
 - wait_research (spec 11-10, 21.3, 23.2/23.3): reads the tree only (never acts, never refreshes by itself).
   Every poll re-binds the single document whose URL equals the job URL (else CONVERSATION_MISMATCH), enforces the
@@ -52,8 +53,8 @@ Rules (spec section 11, Task 8 rulings):
   a card exists). Completion = stop_response absent (positive anchor prompt_input) AND the done phrase in the last
   turn after the card AND >= 1 report control inside the report panel, held for complete_hold_s with a stable
   signature. After stall_s without a signature change the injected `recover(url) -> bool` (spec 11-12) is called at
-  most once and only when an enabled Hyperlink inside a navigation landmark, not offscreen (nor any ancestor), whose
-  URL equals the job URL exactly is in the tree now; otherwise RECOVERY_UNAVAILABLE (nothing refreshed). A second
+  most once and only when an enabled, invokable Hyperlink inside a navigation landmark, not offscreen (nor any
+  ancestor), whose URL equals the job URL exactly is in the tree now; otherwise RECOVERY_UNAVAILABLE (nothing refreshed). A second
   stall, a failed recovery (False or BackendError) -> RESEARCH_STALLED. max_wait_s is a separate hard cap
   (RESEARCH_TIMEOUT), with every sleep clamped to the remaining budget. A BackendError while reading the tree is
   retried up to backend_retries consecutive times, then re-raised; other errors propagate. Progress lines go to
@@ -101,11 +102,12 @@ Error codes (StepError.code; "started?" = may research have started):
     UNREVIEWED_START       research progress seen; stop_response invoked (details.stopped). started? YES
     COUNTDOWN_NOT_CANCELLED  cancel and edit fallback could not be verified; stop_response invoked first if
                            present (details.stop_invoked, act_errors). started? possible (not seen yet)
-    ALREADY_STARTED        approve: research already runs or ran in the bound conversation (details.signal or
-                           details.reason); nothing invoked. started? YES (before this call)
-    PLAN_CARD_STALE        approve: the newest plan-control turn has no enabled plan_start, has a running countdown,
-                           or the plan-control turn count differs from expect_cards (raised before the Invoke);
-                           nothing invoked. started? no
+    ALREADY_STARTED        approve: research already runs or ran in the bound conversation (details.signal);
+                           nothing invoked. started? YES (before this call)
+    PLAN_CARD_STALE        approve: a turn follows the newest plan-control turn with no research signal
+                           (details.reason turn_after_card), the newest plan-control turn has no enabled plan_start,
+                           has a running countdown, or the plan-control turn count differs from expect_cards (raised
+                           before the Invoke); nothing invoked. started? no
     RESEARCH_NOT_STARTED   approve: plan_start invoked once, no progress signal within approve_verify_s. started?
                            possible (the hidden window may lag) - collect later, never approve again
     RESEARCH_STALLED       wait: no progress for stall_s after the one recovery, or the recovery failed. started? YES
@@ -208,6 +210,9 @@ def _absent(ctx: LocatorContext, key: str, anchor: str) -> Optional[bool]:
     """True/False only when the positive anchor resolved in this snapshot; else None."""
     if not _try(ctx, anchor):
         return None
+    ent = ctx.locs["locators"].get(key) or {}
+    if ent.get("scope") == "composer" and not locators._scope_roots("composer", ctx, key):
+        return None   # no composer root (min_buttons unmet): a missing composer button proves nothing (X2-C-11)
     found = _try(ctx, key)
     if found is None:
         return None
@@ -821,11 +826,18 @@ def wait_plan_and_cancel(tree, locs: dict, cfg: StepConfig, url: str, prev_cards
 def probe_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> dict:
     """Read-only look at the bound conversation (never acts): {"start_enabled": any plan card has an enabled
     `plan_start` (fail closed: an older card still startable counts), "plan_cards": number of plan-control turns
-    (turns holding any plan control, also a startless one; the same count as plan/edit `cards`), "url": the document's URL}."""
+    (turns holding any plan control, also a startless one; the same count as plan/edit `cards`),
+    "research_started": a research signal after the newest plan-control turn (a research status, a thought title or
+    the done phrase; deliberately not stop_response alone, which a canned turn or a generating plan shows too, nor a
+    report control, which an EARLIER research's panel would supply), "url": the document's URL}.
+    The start button's enabled state after its Invoke is unmeasured live, so `start_enabled` alone never says
+    whether a research runs (X2-C-1)."""
     doc = bind_conversation(tree, url)
     ctx = _Poll(tree, locs, cfg, doc.id, url).snap()
     cards = _cards(ctx)
+    sigs = _signals(ctx)
     return {"start_enabled": any(start.enabled for _turn, start in cards), "plan_cards": len(_control_turns(ctx)),
+            "research_started": bool(sigs.statuses or sigs.titles or sigs.done),
             "url": privacy.scrub(ctx.doc.value)}
 
 
@@ -1021,7 +1033,9 @@ def approve(tree, locs: dict, cfg: StepConfig, url: str, expect_cards: Optional[
     if not controls:
         raise StepError("NO_PLAN_CARD", {})
     if turns[-1].id != controls[-1].id:
-        raise StepError("ALREADY_STARTED", {"reason": "turn_after_card"})
+        # a turn follows the card but no research signal does (the edit fallback's canned turn, an error turn):
+        # nothing started; invoking the card's start through that turn is unmeasured live, so never (X2-C-3)
+        raise StepError("PLAN_CARD_STALE", {"reason": "turn_after_card", "cards": len(controls)})
     cards = _cards(ctx)
     if not cards or controls[-1].id != cards[-1][0].id or not cards[-1][1].enabled:
         raise StepError("PLAN_CARD_STALE", {"reason": "newest_card_not_startable", "cards": len(controls)})
@@ -1051,11 +1065,13 @@ def approve(tree, locs: dict, cfg: StepConfig, url: str, expect_cards: Optional[
 
 
 def _return_links(doc: Node, url: str) -> List[Node]:
-    """Enabled Hyperlinks inside a navigation landmark (the sidebar), not offscreen (nor any ancestor), whose URL
-    equals the job URL exactly. Matched by URL value only; their names are never read."""
+    """Enabled Hyperlinks with the Invoke pattern inside a navigation landmark (the sidebar), not offscreen (nor any
+    ancestor), whose URL equals the job URL exactly. Matched by URL value only; their names are never read."""
     out = []
     for n, anc in doc.walk():
         if n.ct != "Hyperlink" or not n.enabled or n.offscreen or any(a.offscreen for a in anc):
+            continue
+        if "invoke" not in n.patterns:   # _recover invokes it: a link it cannot invoke is no way back (X2-C-10)
             continue
         target = n.value or str((n.aria or {}).get("href") or "")
         if target == url and any((a.role or "").strip().lower() == "navigation" for a in anc):
@@ -1083,53 +1099,69 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
         return dict(extra, longest_no_change_s=round(longest, 1), recoveries=list(recoveries),
                     last_status=last_text, waited_s=round(cfg.clock() - start, 1))
 
-    while True:
-        ctx = reader.snap(deadline=deadline)
-        resolve("prompt_input", ctx)   # positive anchor: label drift fails fast (UI_LOCATOR_MISS)
-        now = cfg.clock()
-        sigs = _signals(ctx)
-        changed = sigs.sig != last_sig
-        if last_sig is not None:
-            longest = max(longest, now - last_change)
-        if changed:
-            last_sig, last_change = sigs.sig, now
-        if sigs.text and sigs.text != last_text:
-            last_text = sigs.text
-            if on_progress is not None:
-                on_progress("[%ds] Progress: %s" % (int(now - start), sigs.text))
-        if sigs.error and sigs.stop_absent is True:
-            raise StepError("GEMINI_ERROR_RESPONSE", info())
-        if sigs.complete:
-            if done_since is None or changed:
-                done_since = now
-            if now - done_since >= cfg.complete_hold_s:
-                return WaitResult(True, round(longest, 1), recoveries, last_text, round(now - start, 1))
-        else:
-            done_since = None
-        if now >= deadline:
-            raise StepError("RESEARCH_TIMEOUT", info(max_wait_s=round(cfg.max_wait_s, 1)))
-        if now - last_change >= cfg.stall_s:
-            if recovered:
-                raise StepError("RESEARCH_STALLED", info(reason="no_change_after_recovery"))
-            if recover is None:
-                raise StepError("RECOVERY_UNAVAILABLE", info(reason="no_recover"))
-            if not _return_link_visible(ctx, url):
-                raise StepError("RECOVERY_UNAVAILABLE", info(reason="return_link_not_visible"))
-            recovered = True
-            entry = {"at": round(now - start, 1), "why": "no_change", "no_change_s": round(now - last_change, 1),
-                     "ok": False}
-            recoveries.append(entry)
-            try:
-                entry["ok"] = bool(recover(url))
-            except BackendError as exc:
-                entry["error"] = type(exc).__name__
-            if not entry["ok"]:
-                raise StepError("RESEARCH_STALLED", info(reason="recovery_failed"))
-            last_sig, last_change = None, cfg.clock()
-        rem = deadline - cfg.clock()
-        if rem <= 0:
-            raise StepError("RESEARCH_TIMEOUT", info(max_wait_s=round(cfg.max_wait_s, 1)))
-        cfg.sleep(min(reader.interval(), rem))
+    try:
+        while True:
+            ctx = reader.snap(deadline=deadline)
+            resolve("prompt_input", ctx)   # positive anchor: label drift fails fast (UI_LOCATOR_MISS)
+            now = cfg.clock()
+            sigs = _signals(ctx)
+            changed = sigs.sig != last_sig
+            if last_sig is not None:
+                longest = max(longest, now - last_change)
+            if changed:
+                last_sig, last_change = sigs.sig, now
+            if sigs.text and sigs.text != last_text:
+                last_text = sigs.text
+                if on_progress is not None:
+                    on_progress("[%ds] Progress: %s" % (int(now - start), sigs.text))
+            if sigs.error and sigs.stop_absent is True:
+                raise StepError("GEMINI_ERROR_RESPONSE", info())
+            if sigs.complete:
+                if done_since is None or changed:
+                    done_since = now
+                if now - done_since >= cfg.complete_hold_s:
+                    return WaitResult(True, round(longest, 1), recoveries, last_text, round(now - start, 1))
+            else:
+                done_since = None
+            if now >= deadline:
+                raise StepError("RESEARCH_TIMEOUT", info(max_wait_s=round(cfg.max_wait_s, 1)))
+            if now - last_change >= cfg.stall_s:
+                if recovered:
+                    raise StepError("RESEARCH_STALLED", info(reason="no_change_after_recovery"))
+                if recover is None:
+                    raise StepError("RECOVERY_UNAVAILABLE", info(reason="no_recover"))
+                if not _return_link_visible(ctx, url):
+                    raise StepError("RECOVERY_UNAVAILABLE", info(reason="return_link_not_visible"))
+                recovered = True
+                entry = {"at": round(now - start, 1), "why": "no_change", "no_change_s": round(now - last_change, 1),
+                         "ok": False}
+                recoveries.append(entry)
+                try:
+                    entry["ok"] = bool(recover(url))
+                except BackendError as exc:
+                    entry["error"] = type(exc).__name__
+                except StepError as exc:   # CONVERSATION_MISMATCH after the reload: recorded, then re-raised
+                    entry["error"] = exc.code
+                    raise
+                if not entry["ok"]:
+                    raise StepError("RESEARCH_STALLED", info(reason="recovery_failed"))
+                last_sig, last_change = None, cfg.clock()
+            rem = deadline - cfg.clock()
+            if rem <= 0:
+                raise StepError("RESEARCH_TIMEOUT", info(max_wait_s=round(cfg.max_wait_s, 1)))
+            cfg.sleep(min(reader.interval(), rem))
+    except Exception as exc:
+        # every error leaving the wait carries its bookkeeping (spec 11-12: every recovery is recorded), also one
+        # the recovery raised after it acted (X2-C-7): a StepError in its details (its own keys win), every error
+        # (LocatorMiss, a BackendError after the retries, ...) in `wait_info`
+        done = privacy.scrub(info())
+        if isinstance(exc, StepError):
+            exc.details = privacy.scrub(dict(done, **exc.details))
+        try:
+            exc.wait_info = done
+        except AttributeError:
+            pass
+        raise
 
 
 # -- recovery (spec 11-12, 20-9, 21.3) and extraction (spec 11-10, 23.3) --------
@@ -1166,8 +1198,8 @@ def _menu_ctx(tree, locs: dict) -> LocatorContext:
 
 def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     """Spec 11-12: app menu `보기 -> 새로고침`, the document becomes exactly the fresh-chat URL, the sidebar is
-    opened if closed, the return link (an enabled, on-screen Hyperlink inside a navigation landmark whose URL VALUE
-    equals `url` exactly; names never read) is retried for RETURN_LINK_WAIT_S and invoked, the document must re-bind
+    opened if closed, the return link (an enabled, invokable, on-screen Hyperlink inside a navigation landmark whose URL
+    VALUE equals `url` exactly; names never read) is retried for RETURN_LINK_WAIT_S and invoked, the document must re-bind
     to exactly `url`, a running plan countdown seen right after the re-entry is cancelled at once (spec 20-8), and
     the sidebar is closed again if this opened it. The countdown check watches the re-bound document for
     cancel_verify_s (a countdown that renders late is cancelled too) and fails (False) when a `취소` is still there.

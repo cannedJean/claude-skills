@@ -291,9 +291,15 @@ def set_aside_rejected(job_dir: Path, res: dict) -> list[str]:
     return moved
 
 
+APPROVE_NOTHING_CLICKED_CODES = ("CONVERSATION_MISMATCH", "PLAN_CARD_STALE")
+
+
 def approve_clicked_nothing(res: dict) -> bool:
-    """An approve refused for conversation identity before anything was clicked leaves the plan awaiting approval."""
-    return res.get("step") == "approve" and res.get("code") == "CONVERSATION_MISMATCH" and not res.get("confirm_clicked")
+    """An approve refused before anything was clicked (conversation identity, or the driver's PLAN_CARD_STALE: the
+    card on screen is not the reviewed, startable one, e.g. the edit fallback's canned turn follows it) leaves the
+    plan awaiting approval / a new read (edit), never "collect later"."""
+    return (res.get("step") == "approve" and res.get("code") in APPROVE_NOTHING_CLICKED_CODES
+            and not res.get("confirm_clicked"))
 
 
 def status_after_failure(job: dict, res: dict, code: str) -> str:

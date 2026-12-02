@@ -30,8 +30,9 @@ request.json fields
 
 `collect` never starts a research: the driver's `--step collect` never invokes anything but the stall recovery
 (app menu reload + return link), and before running it the relay probes the page (read-only: the driver's
-`--step probe`, which prints {"start_enabled": bool, "plan_cards": int, "url": str}) and refuses with COLLECT_WOULD_START when the plan
-card still has an active start button. approve's PLAN_CHANGED gate compares `plan_cards` with the request's
+`--step probe`, which prints {"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str}) and
+refuses with COLLECT_WOULD_START when the plan card still has an active start button and no research signal follows
+it (`research_started` false; a driver without the field counts as false). approve's PLAN_CHANGED gate compares `plan_cards` with the request's
 `expected_plan_count` (both count plan-control turns: turns holding any plan control, a startless one included). `probe` only runs that read-only probe and writes it to result.json.
   allow_missing_confirm   approve: keep going when the plan card has no active start button (collect: always)
 
@@ -151,6 +152,7 @@ LINE_APP = "Local Gemini app ready via CDP"
 LINE_NAVIGATE = "Navigating to conversation:"
 LINE_PROMPT_SENT = "Prompt submitted."
 PROGRESS_RE = re.compile(r"\[(\d+)s\] Progress: (.*)$")
+PROGRESS_LINE_RE = re.compile(r"^\s*" + PROGRESS_RE.pattern)   # a progress line: the driver prints it at line start
 APP_STATUS_RE = re.compile(r"status=([a-z_]+)")
 PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "      # printed by the driver right before the report block
 CONVERSATION_PREFIX = "[CONVERSATION] "          # printed by the driver as soon as the step's conversation is bound
@@ -342,8 +344,9 @@ def text_arg(features, feat_key, flag_file, flag_text, path, what):
 
 def probe_page(req, py, timeout=45, job=None):
     """Read-only look at the conversation through the driver's `--step probe` (it settles the page on req.resume_url).
-    Returns the driver's {"start_enabled": bool, "plan_cards": int, "url": str} plus `active_confirm` (1/0) for the gates below, or
-    {"error": ...} when the probe failed (non-zero exit or no JSON)."""
+    Returns the driver's {"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str} plus
+    `active_confirm` (1/0) for the gates below, or {"error": ...} when the probe failed (non-zero exit or no JSON).
+    A driver that does not print research_started reads as False (the old gate: the start button alone)."""
     try:
         driver = resolve_driver(req)
     except Fail as e:
@@ -381,8 +384,19 @@ def probe_page(req, py, timeout=45, job=None):
     cards = info.get("plan_cards")
     if cards is not None and (isinstance(cards, bool) or not isinstance(cards, int)):
         return {"error": "driver probe broke its contract: plan_cards is not an integer"}
+    if "research_started" in info and not isinstance(info["research_started"], bool):
+        return {"error": "driver probe broke its contract: research_started is not a boolean"}
+    info["research_started"] = info.get("research_started", False)
     info["active_confirm"] = 1 if info["start_enabled"] else 0
     return info
+
+
+def collect_would_start(probe_info):
+    """collect's gate (X2-C-1): a pending plan is an enabled start button with no research signal after the newest
+    plan-control turn. The button alone proves nothing once a research ran (its enabled state after the Invoke is
+    unmeasured live); approve's own gates still use the button alone."""
+    active = bool(probe_info.get("active_confirm") or probe_info.get("start_enabled"))   # either one: fail closed
+    return active and probe_info.get("research_started") is not True
 
 
 class Run:
@@ -440,10 +454,20 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                     lines.append(line)
                 if not is_out:
                     continue
-                if REPORT_START in line:
+                if line.strip() == REPORT_START:
                     run.in_report = True   # the report may quote anything: no control line counts after this
                 if run.in_report:
                     continue   # the report body may quote any control line: none of them counts
+                m = PROGRESS_LINE_RE.match(line)
+                if m:   # a progress line (Gemini's status / thought title) is never a control line (X2-C-6)
+                    run.progress = (int(m.group(1)), m.group(2).strip())
+                    if progress_path:
+                        try:
+                            with open(progress_path, "a", encoding="utf-8", newline="\n") as pf:
+                                pf.write(json.dumps({"ts": now_iso(), "elapsed_s": run.progress[0], "text": scrub_text(run.progress[1])}, ensure_ascii=False) + "\n")
+                        except OSError:
+                            pass
+                    continue
                 if run.conversation is None and line.lstrip().startswith(CONVERSATION_PREFIX):
                     conv = parse_conversation_line(line)
                     if conv:
@@ -561,15 +585,23 @@ def classify(run, step):
     return None
 
 
-def extract_block(text, start, end):
-    s = text.rfind(start)
-    if s < 0:
+def _marker_re(marker):
+    """A whole line equal to `marker` (surrounding blanks allowed): a marker quoted inside another line never counts."""
+    return re.compile(r"^[ \t]*" + re.escape(marker) + r"[ \t]*\r?$", re.M)
+
+
+def extract_block(text, start, end, first=False):
+    """The text between a whole `start` line (the last one, or the first with first=True) and the next whole `end`
+    line -> (body, complete) or (None, False). The driver prints its markers as lines of their own and defangs any
+    Gemini line that would equal one (X2-C-2), so a marker inside a line (a JSON string, a progress title) is text."""
+    starts = list(_marker_re(start).finditer(text or ""))
+    if not starts:
         return None, False
-    s += len(start)
-    e = text.find(end, s)
-    if e < 0:
+    s = (starts[0] if first else starts[-1]).end()
+    e = _marker_re(end).search(text, s)
+    if e is None:
         return text[s:], False
-    return text[s:e], True
+    return text[s:e.start()], True
 
 
 def parse_hook(run):
@@ -590,20 +622,21 @@ def parse_plan_block(stdout):
 
 
 def parse_report(run):
-    body, complete = extract_block(run.stdout, REPORT_START, REPORT_END)
+    body, complete = extract_block(run.stdout, REPORT_START, REPORT_END, first=True)
     return body.strip() if body and complete else None
 
 
 def before_report(stdout):
-    """The driver's own log: everything before the first report marker (the report body may quote anything)."""
-    cut = stdout.find(REPORT_START)
-    return stdout if cut < 0 else stdout[:cut]
+    """The driver's own log: everything before the first line equal to the report marker (the report body may quote
+    anything; a marker inside another line, e.g. a progress title, is not the report's start: X2-C-6)."""
+    m = _marker_re(REPORT_START).search(stdout or "")
+    return (stdout or "") if m is None else stdout[:m.start()]
 
 
 def parse_provenance(stdout):
     """The driver's [REPORT_PROVENANCE] line from THIS run: it must be the last line the driver printed before the
     report block (the driver prints it right before the marker), so nothing quoted elsewhere can stand in. -> dict or None"""
-    if stdout.find(REPORT_START) < 0:
+    if _marker_re(REPORT_START).search(stdout or "") is None:
         return None
     lines = [ln.strip() for ln in before_report(stdout).splitlines() if ln.strip()]
     if not lines or not lines[-1].startswith(PROVENANCE_PREFIX):
@@ -660,8 +693,14 @@ def set_aside(path, relay_dir, name, written_since=None):
 
 
 def count_sources(markdown):
-    m = re.search(r"^## 참고 출처 \(Sources\)\s*$(.*)", markdown, re.M | re.S)
-    return len(re.findall(r"^\d+\. \[", m.group(1), re.M)) if m else 0
+    """Numbered entries under the legacy `## 참고 출처 (Sources)` heading, else the http(s) links of the report (a
+    report_md report renders Gemini's own headings and `- ` items: X2-C-5). Same rule as deep_research.py's
+    enforce_report_quality_gate, so both counts stay in step."""
+    clean = (markdown or "").strip()
+    m = re.search(r"^## 참고 출처 \(Sources\)\s*$(.*)", clean, re.M | re.S)
+    if m:
+        return len(re.findall(r"^\d+\. \[", m.group(1), re.M))
+    return len(re.findall(r"\[[^\]]+\]\(https?://[^)]+\)", clean))
 
 
 def base_result(req, run=None):
@@ -782,10 +821,11 @@ def do_step(job, req, relay_dir, result_path):
                             "conversation no longer exists; " + MISMATCH_HINT})
                 write_result(result_path, res)
                 return res, 2
-            if probe_info.get("active_confirm"):
+            if collect_would_start(probe_info):
                 res = base_result(req)
                 res.update({"status": "error", "code": "COLLECT_WOULD_START", "exit_code": 2, "probe": probe_info,
-                            "message": "the plan card still has an active '연구 시작' button: the research has not started",
+                            "message": "the plan card still has an active '연구 시작' button and no research signal "
+                                       "follows it: the research has not started",
                             "hint": "this is a pending plan, not a running research; the caller approves it (approve --reason) or edits it"})
                 write_result(result_path, res)
                 return res, 2
@@ -816,7 +856,8 @@ def do_step(job, req, relay_dir, result_path):
     if pinned:   # the conversation this run bound, on every result (errors too), so the caller can collect later
         res.update({"conversation_id": pinned["conversation_id"], "conversation_url": pinned["url"]})
     if probe_info is not None:
-        res["probe"] = {k: probe_info.get(k) for k in ("url", "active_confirm", "active_edit", "plan_cards", "report_len", "navigated", "error")}
+        res["probe"] = {k: probe_info.get(k) for k in ("url", "active_confirm", "active_edit", "plan_cards",
+                                                       "research_started", "report_len", "navigated", "error")}
     if step == "collect" and run.confirm_clicked:
         # the probe saw no active button, yet the driver clicked one (a card rendered in between): say so loudly
         res.update({"status": "error", "code": "COLLECT_STARTED_RESEARCH", "exit_code": 2,

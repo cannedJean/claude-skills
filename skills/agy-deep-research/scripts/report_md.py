@@ -237,15 +237,22 @@ def find_report_panel(doc: Node, allowed, labels: Optional[Iterable] = None) -> 
 
 
 def find_report_root(doc: Node, allowed, labels: Optional[Iterable] = None) -> Optional[Node]:
-    """The report body inside the panel: the panel child on the path to the H1."""
+    """The report body inside the panel: the panel child on the path to the H1, but only when the panel's other
+    children hold no Hyperlink (they are the header bar: title, toc/share/make/close buttons). Otherwise, and when
+    the H1 is the panel or its direct child, the whole panel (X2-C-4: with only one control label matching, the
+    panel found can be an inner body container whose sibling holds the cited links)."""
     panel = find_report_panel(doc, allowed, labels)
     if panel is None:
         return None
     for n, anc in panel.walk():
         if n.id in allowed and _level(n) == 1:
-            if n is panel:
+            if n is panel or len(anc) < 2:   # anc[0] is the panel itself
                 return panel
-            return anc[1] if len(anc) > 1 else n  # anc[0] is the panel itself
+            body = anc[1]
+            others = [c for c in panel.children if c is not body]
+            if any(x.ct == "Hyperlink" for c in others for x, _ in c.walk()):
+                return panel
+            return body
     return None
 
 

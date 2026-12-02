@@ -268,7 +268,8 @@ class RelayProbeTestCase(unittest.TestCase):
     def test_probe_contract_is_documented(self) -> None:
         import run_deep_research as rdr
         for doc in (relay_step.__doc__, rdr.__doc__):
-            self.assertIn('{"start_enabled": bool, "plan_cards": int, "url": str}', doc or "")
+            text = " ".join((doc or "").split())
+            self.assertIn('{"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str}', text)
 
     def test_no_removed_failure_codes(self) -> None:
         codes = {f[1] for f in relay_step.FAILURES}

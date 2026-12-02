@@ -223,7 +223,8 @@ and no-review paths:
 
 - `collect` re-attaches to a research that is running or finished. It **never starts one**: the relay first probes the
   page read-only (the driver's `--step probe`, which settles the page on the conversation first)
-  and refuses with `COLLECT_WOULD_START` when the plan card still has an active "연구 시작" button; only then does it run
+  and refuses with `COLLECT_WOULD_START` when the plan card still has an active "연구 시작" button and no research signal
+  (status, thought title or done phrase) follows it; only then does it run
   `--step approve`, which without an active button falls through to the report wait. Should a click still happen (a
   card rendered in between) the result is `COLLECT_STARTED_RESEARCH`, not `completed`.
 - `approve` probes first too: a page that did not settle on `resume_url`'s conversation → `CONVERSATION_MISMATCH`
@@ -232,7 +233,7 @@ and no-review paths:
   `CONVERSATION_MISMATCH`. `edit` probes only to settle the tab on the conversation before the driver runs.
 - `auto` is the caller's explicit no-review mode (`--step auto`); its conversation is the new chat the driver pinned
   when the plan appeared, recorded from the report provenance (never from a later look at the page).
-- `probe` only runs the read-only page probe: `{"start_enabled": bool, "plan_cards": int, "url": str}`.
+- `probe` only runs the read-only page probe: `{"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str}`.
 - When the probe itself fails (the driver is not available) `collect` refuses with `COLLECT_PROBE_FAILED` unless the
   request carries `allow_probe_error` (the caller sets it only when an approve is on record).
 

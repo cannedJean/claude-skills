@@ -8,9 +8,11 @@ Runs one step on the Gemini desktop app through Windows UI Automation on the too
           `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count" (plan-control turns)}.
   edit    on --resume-url: `연구 계획 수정` -> feedback -> send -> the revised card (countdown cancelled) -> the same block
           (event on_plan_revised). The previous step's cancel result comes from <job>/relay/driver_state.json.
-  probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "url": str} (an active start
-          button on any plan card, the number of plan-control turns, i.e. turns holding any plan control, a startless
-          one included - the same count as `plan_count` above -, the bound conversation's URL).
+  probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "research_started": bool,
+          "url": str} (an active start button on any plan card, the number of plan-control turns, i.e. turns holding
+          any plan control, a startless one included - the same count as `plan_count` above -, whether a research
+          signal (status, thought title or done phrase) follows the newest plan-control turn, the bound
+          conversation's URL).
   approve on --resume-url, only with this job's reviewed driver state for that URL (relay/driver_state.json from the
           plan/edit step; else PLAN_CARD_STALE before anything is touched): `[CONVERSATION]`, then steps.approve with
           expect_cards = the reviewed plan-control turn count, printing `Clicking '연구 시작'` right before its single
@@ -120,6 +122,38 @@ def exit_code_for(code: str) -> int:
 
 def _say(text: str) -> None:
     print(privacy.scrub(str(text)), flush=True)
+
+
+# Every line the relay (relay_step.py) reads as protocol: block markers, the hook markers, the prefixed records and
+# the control lines. A Gemini-derived line printed before the report block whose stripped form equals or starts with
+# one of them (or is a progress line) is printed defanged (X2-C-2), so Gemini's text never stands in for the driver's.
+PROTOCOL_TOKENS = tuple(t.strip() for t in (
+    relay_step.REPORT_START, relay_step.REPORT_END, relay_step.PLAN_BLOCK_START, relay_step.PLAN_BLOCK_END,
+    relay_step.MARK_START, relay_step.MARK_END, relay_step.PROVENANCE_PREFIX, relay_step.RESEARCH_META_PREFIX,
+    relay_step.CONVERSATION_PREFIX, relay_step.DRIVER_ERROR_PREFIX, relay_step.LINE_CONFIRM, relay_step.LINE_EDIT,
+    relay_step.LINE_MONITOR, relay_step.LINE_APP, relay_step.LINE_NAVIGATE, relay_step.LINE_PROMPT_SENT))
+DEFANG = "> "
+
+
+def defang_line(line: str) -> str:
+    """`line` with DEFANG in front when its stripped form equals or starts with a protocol token or is a progress
+    line; else unchanged."""
+    s = (line or "").strip()
+    if s and (s.startswith(PROTOCOL_TOKENS) or relay_step.PROGRESS_RE.match(s)):
+        return DEFANG + line
+    return line
+
+
+def _plan_block(plan_text: str) -> None:
+    """The `--- [Research Plan] ---` block, line by line: every plan line (already scrubbed one by one by
+    extract_plan_text) defanged and scrubbed on its own, so a short block with one sensitive line never collapses
+    into one redaction token that swallows the markers (X2-C-9)."""
+    print("", flush=True)
+    print(PLAN_BLOCK_START, flush=True)
+    for line in (plan_text or "").split("\n"):
+        _say(defang_line(line))
+    print(PLAN_BLOCK_END, flush=True)
+    print("", flush=True)
 
 
 def log(msg):
@@ -731,7 +765,7 @@ def _new_plan(run: StepRun):
     res = steps.wait_plan_and_cancel(tree, locs, cfg, url, 0)
     run.job.save_state(step="plan", url=url, cancel=res["cancel"], cards=res["cards"], host_mode=run.session.mode,
                        browser_pid=run.session.browser_pid)
-    _say("\n" + PLAN_BLOCK_START + "\n" + res["plan_text"] + "\n" + PLAN_BLOCK_END + "\n")
+    _plan_block(res["plan_text"])
     return url, res
 
 
@@ -759,7 +793,7 @@ def step_edit(run: StepRun) -> None:
 def step_probe(run: StepRun) -> None:
     info = steps.probe_conversation(run.tree, run.locs, run.cfg, run.args.resume_url)
     _say(json.dumps({"start_enabled": bool(info["start_enabled"]), "plan_cards": int(info["plan_cards"]),
-                     "url": info["url"]}, ensure_ascii=False))
+                     "research_started": bool(info["research_started"]), "url": info["url"]}, ensure_ascii=False))
 
 
 # -- approve / collect / auto: one path after the start (spec 11-9/10/12, 21.1, 23) -----------------------------
@@ -818,7 +852,8 @@ def _research_to_report(run: StepRun, url: str) -> None:
     try:
         wait = steps.wait_research(tree, locs, cfg, url, _progress, recover)
     except Exception as exc:
-        d = exc.details if isinstance(exc, steps.StepError) else {}
+        # wait_research puts its bookkeeping on every error it lets out (StepError details, else `wait_info`)
+        d = exc.details if isinstance(exc, steps.StepError) else (getattr(exc, "wait_info", None) or {})
         _print_meta(run, False, d.get("longest_no_change_s"), d.get("recoveries"))
         raise
     try:

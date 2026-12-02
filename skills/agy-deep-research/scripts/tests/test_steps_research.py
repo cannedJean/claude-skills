@@ -419,7 +419,7 @@ class ApproveTests(unittest.TestCase):
                 self.assertEqual(cm.exception.details["reason"], "countdown_running")
                 self.assertEqual(acts(tree), [])
 
-    def test_approve_refuses_when_any_turn_follows_newest_card(self):
+    def test_approve_refuses_when_any_turn_follows_newest_card_without_a_research_signal(self):
         for case in ("notify_only", "error_turn"):
             with self.subTest(case=case):
                 spec = load("research_flow_ko.json")
@@ -434,7 +434,8 @@ class ApproveTests(unittest.TestCase):
                 tree = TimelineTree(spec, clock)
                 with self.assertRaises(steps.StepError) as cm:
                     steps.approve(tree, locs(), cfg(clock), BOUND)
-                self.assertEqual(cm.exception.code, "ALREADY_STARTED")
+                # no research signal after the card: nothing started, never "collect later" (X2-C-3)
+                self.assertEqual(cm.exception.code, "PLAN_CARD_STALE")
                 self.assertEqual(cm.exception.details["reason"], "turn_after_card")
                 self.assertEqual(acts(tree), [])
 
