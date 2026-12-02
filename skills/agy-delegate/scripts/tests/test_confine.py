@@ -316,7 +316,6 @@ class Hook(unittest.TestCase):
             f'python.exe "{DR}" --job "{R}"',
             f'python3 "{DR}" --job "{R}"',
             f'py "{DR}" --job "{R}"',
-            f'python "{DR}" --job "{R}" --worker',
             f'python -u "{DR}" --job "{R}"',
             f'"{sys.executable}" "{DR}" --job "{R}"',
         ]
@@ -384,7 +383,6 @@ class Hook(unittest.TestCase):
             f"python.exe \"{DR}\" --job \"{R}\"", f"PY.EXE \"{DR}\" --job \"{R}\"",
             f"py -B \"{DR}\" --job \"{R}\"", f"python -u -B -E -s -S -O \"{DR}\" --job \"{R}\"",
             f"python -OO \"{DR}\" --job \"{R}\"", f"python \"{DR}\" --job=\"{R}\"",
-            f"python \"{DR}\" --job \"{R}\" --worker",
             f"  python \"{DR}\"   --job \"{R}\"  ",
             f"\"{sys.executable}\" \"{DR}\" --job \"{R}\"",
             f"python \"{DR.replace(BS, '/')}\" --job \"{R.replace(BS, '/')}\"",
@@ -625,6 +623,42 @@ class Hook(unittest.TestCase):
                 dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "{}"})
                 self.assertEqual((dec, rule), ("deny", "protected"), target)
 
+    def test_deep_research_worker_form_denied(self):
+        # B5 fix 2 ruling 2: relay_step.py spawns its own worker with Popen; agy never runs `--worker` itself
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        for cmd in (f'python "{DR}" --job "{R}" --worker', f'python "{DR}" --job="{R}" --worker',
+                    f'python -u "{DR}" --job "{R}" --worker', f'"{sys.executable}" "{DR}" --job "{R}" --worker',
+                    f'python "{DR}" --worker --job "{R}"', f'python "{DR}" --job "{R}" --worker --worker'):
+            with self.subTest(cmd=cmd):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        for cmd in (f'python "{DR}" --job "{R}"', f'python "{DR}" --job="{R}"'):
+            with self.subTest(plain=cmd):
+                dec, rule, reason = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual(dec, "ask", (cmd, rule, reason))
+
+    def test_deep_research_fg_files_write_denied(self):
+        # B5 fix 2 ruling 1: every relay/fg_* path (tracer stop files and the like) is protected like foreground.jsonl
+        for pf in ("relay/fg_stop_approve_3-1-2", "relay/fg_stop", "relay/fg_x.json", "RELAY/FG_STOP_A",
+                   "relay\\fg_stop_a", "relay/fg_","relay/fg_dir/inner.txt"):
+            for target in (pf, str(self.root / pf)):
+                with self.subTest(target=target):
+                    for tool, args in (
+                            ("write_to_file", {"TargetFile": target, "CodeContent": ""}),
+                            ("replace_file_content", {"TargetFile": target, "TargetContent": "a",
+                                                      "ReplacementContent": "b"})):
+                        dec, rule, _ = self.decide_audit(tool, args)
+                        self.assertEqual((dec, rule), ("deny", "protected"), (tool, target))
+        # not every name starting with fg_ anywhere: only under relay/
+        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "fg_notes.txt", "CodeContent": "x"})
+        self.assertEqual(dec, "ask")
+        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "relay/notes_fg_.txt", "CodeContent": "x"})
+        self.assertEqual(dec, "ask")
+        # reads stay allowed
+        dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": "relay/fg_stop_a"})
+        self.assertEqual(dec, "ask")
+
     def test_deep_research_driver_state_write_create_rename_link_denied(self):
         # relay/driver_state.json carries the previous cancel result and the pinned host mode to the next step
         for pf in ("relay/driver_state.json", "RELAY/Driver_State.JSON", "relay\\driver_state.json",
@@ -681,7 +715,7 @@ class Hook(unittest.TestCase):
         import confine_hook
         for doc_name, text in (("README.md", readme), ("confine_hook docstring", confine_hook.__doc__)):
             for name in ("relay/request.json", "prompt.md", "goal.md", "feedback_*.md", "job.json",
-                         "relay/result.json", "relay/started.json", "relay/foreground.jsonl"):
+                         "relay/result.json", "relay/started.json", "relay/foreground.jsonl", "relay/fg_*"):
                 with self.subTest(doc=doc_name, name=name):
                     self.assertIn(name, text)
 

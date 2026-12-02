@@ -17,11 +17,13 @@ In deep-research mode (AGY_CONFINE_MODE="deep-research"):
   - READ_TOOLS are permitted inside <workdir> and AGY_CONFINE_DR_DIR.
   - Write tools are permitted only inside <workdir>, and caller control files (relay/request.json,
     prompt.md, goal.md, feedback_*.md, job.json, relay/result.json, relay/started.json, relay/foreground.jsonl,
-    relay/driver_state.json) and every *.py file are denied with rule "protected".
+    relay/fg_* (any path whose relay/ child starts with fg_: R6 foreground tracer files), relay/driver_state.json)
+    and every *.py file are denied with rule "protected".
   - Also denied there with rule "protected": files with an executable/script extension (.bat .cmd .com .exe .ps1
     .psm1 .vbs .vbe .js .jse .wsf .wsh .lnk .pif .scr .msc .hta .cpl), Python artefacts (.py .pyw .pyc .pyo .pyz
     .pth), anything under __pycache__, and files named python/python3/py with any extension.
-  - run_command must match exactly INTERP [FLAGS] SCRIPT --job JOB [--worker] (no ' ^ % ! & | < > ( ) ; ` $ or
+  - run_command must match exactly INTERP [FLAGS] SCRIPT --job JOB (also --job=JOB; no trailing --worker or any
+    other argument: relay_step.py starts its own worker with Popen, agy never does) (no ' ^ % ! & | < > ( ) ; ` $ or
     newline anywhere; only ASCII space/tab between tokens; tokens fully double-quoted or unquoted; paths compared
     literally, ASCII A-Z case and separator folded only, non-ASCII case look-alikes refused): INTERP a bare python / python3 / py (optionally .exe) or the literal sys.executable, FLAGS from
     -u -B -E -s -S -O -OO, SCRIPT the canonical
@@ -237,6 +239,9 @@ def is_protected_file(rel: str, mode: str = "default") -> bool:
             return True
         if re.match(r"^feedback_[^/]+\.md$", rel_lower):
             return True
+        # R6 foreground tracer files (relay/foreground.jsonl above, and every relay/fg_* path: stop files, logs)
+        if len(parts) >= 2 and parts[0].lower() == "relay" and parts[1].lower().startswith("fg_"):
+            return True
         # nothing agy writes in the work dir may be run or imported: executable/script extensions, Python artefacts,
         # __pycache__, and any file named like the interpreter (cmd.exe searches the current dir first)
         # every path part, not only the last: a folder named python.exe/ or x.bat/ is refused too
@@ -275,7 +280,7 @@ def split_command_line(cmd: str) -> list[str]:
     return tokens
 
 
-# Exact relay shape (round 3): INTERP [FLAGS] SCRIPT --job JOB [--worker]. No shell parsing is trusted: characters a
+# Exact relay shape (round 3; --worker removed in B5 fix 2): INTERP [FLAGS] SCRIPT --job JOB. No shell parsing is trusted: characters a
 # shell or CreateProcess could read differently are refused outright, and every path is compared literally (case and
 # separator folded only, no . / .. collapsing), so the program and script that run are exactly the ones checked.
 DR_FORBIDDEN_CHARS = set("'^%!&|<>();`\r\n$")
@@ -334,7 +339,7 @@ def _literal_path_ok(tok: str, wanted) -> bool:
 
 
 def validate_deep_research_command(cmd: str, root: str, dr_dir: str, cwd: str = ""):
-    """Deep-research run_command: allowed only in the exact shape INTERP [FLAGS] SCRIPT --job JOB [--worker].
+    """Deep-research run_command: allowed only in the exact shape INTERP [FLAGS] SCRIPT --job JOB (or --job=JOB).
     Returns (decision, reason, rule)."""
     def deny(why):
         return "deny", why + " (deep-research mode runs only: python [-u -B -E -s -S -O -OO] " \
@@ -378,7 +383,7 @@ def validate_deep_research_command(cmd: str, root: str, dr_dir: str, cwd: str = 
         job, tail = rest[0][len("--job="):], rest[1:]
     else:
         return deny("--job <workdir> must follow the script")
-    if tail not in ([], ["--worker"]):
+    if tail:   # nothing after the job dir (a trailing --worker included: relay_step.py spawns its worker itself)
         return deny("unexpected arguments %r" % tail)
     if not _literal_path_ok(job, (root, canon(root))):
         return deny("--job %r is not literally the work dir %s" % (job, root))
