@@ -368,7 +368,7 @@ Claude Code
 - 라이브 보고서 트리의 턴 AutomationId.
 
 ### 24.2 구현과 다른 점 (문서 재작성 때 보고, 미해결)
-- §8: 릴레이는 드라이버를 venv 인터프리터가 아니라 자기 인터프리터(agy가 부르는 `python`)로 실행한다. `deep_research.py`는 `request.json`에 `python`을 넣지 않는다. venv로 다시 실행하는 것은 `doctor`·`signin`·`app close`뿐이다. 그 Python에 comtypes가 없으면 모든 job 단계가 `UIA_UNAVAILABLE`이다.
+- ~~§8: 릴레이는 드라이버를 venv 인터프리터가 아니라 자기 인터프리터로 실행한다.~~ **해결(2026-12-02 post-docs)**: 모든 job 단계(plan, edit, approve, collect의 relay 단계, auto)가 `request.json`의 `python`에 venv 인터프리터(`venv_python(venv_dir())`)를 넣고, venv가 없으면 릴레이·tracer 시작 전에 `UIA_UNAVAILABLE`(setup 명령)로 거절한다. 릴레이는 `python`을 검증(절대 경로, 존재, job 디렉터리 밖, python 실행 파일)하고 드라이버와 probe를 `<python> -I -X utf8`로 실행한다. 검증 실패는 `DRIVER_PYTHON_INVALID`(종료 3, 조용한 대체 없음). 필드가 없는 옛 요청만 릴레이 자신의 인터프리터를 쓴다(역시 격리).
 - §7: `collect`가 job 종료 때 인스턴스를 닫는 동작과 `--keep-app`은 없다. 인스턴스는 `app close`로만 닫힌다(`doctor`는 자기가 띄운 것만 닫는다).
 - §7: job 단계의 `ensure`는 로그인 여부를 확인하지 않는다(`NOT_SIGNED_IN`은 `signin`만 낸다). 로그아웃 상태는 로케이터 실패 등으로 나타난다.
 - §15·§20.11: `--show`를 받는 명령이 없다. `signin`은 항상 보이게 띄우고 `doctor`는 항상 숨은 데스크톱이다. 드라이버는 `--show`를 무시한다.

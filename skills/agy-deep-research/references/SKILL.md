@@ -54,7 +54,7 @@ This skill runs **Gemini Deep Research** in the locally installed **Gemini deskt
 
 `relay/result.json` includes: `status` (`plan_ready` | `plan_revised` | `completed` | `started` | `probed` | `error`), `step`, `seq`, `code`, `message`, `hint`, `exit_code`, `rc`, `event`, `url`, `conversation_id`, `conversation_url`, `report_title`, `plan`, `plan_count`, `prompt_sent`, `edit_button_clicked`, `confirm_clicked`, `retried`, `probe`, `details`, `report_file`, `report_chars`, `sources_count`, `elapsed_s`, `stdout_log`, `stderr_log`, and for research steps `host_mode`, `switches`, `longest_no_change_s`, `recoveries`, `research_completion_verified`, `report_warnings`. On a refused report also `report_conversation_id`, `report_url`, `rejected_report`. `relay/started.json`: `status: "started"`, `pid`, `launcher`, `started_at`, `step`, `seq`, and `worker_pid` once the worker runs.
 
-`relay/request.json` fields (read only, written by the caller): `relay_version`, `step`, `seq`, `driver`, `prompt_file`, `feedback_file`, `resume_url`, `expected_url`, `expected_plan_count`, `output`, `timeout`, `deadline`, `mode`, `allow_missing_confirm`, `allow_probe_error`, `gemini_model`, `gemini_thinking`, `env`. A `show` field is ignored: the driver runs on the hidden desktop only.
+`relay/request.json` fields (read only, written by the caller): `relay_version`, `step`, `seq`, `driver`, `prompt_file`, `feedback_file`, `resume_url`, `expected_url`, `expected_plan_count`, `output`, `timeout`, `deadline`, `mode`, `allow_missing_confirm`, `allow_probe_error`, `python`, `gemini_model`, `gemini_thinking`, `env`. The relay runs the driver and its probe with `python` (the skill's driver venv) as `<python> -I -X utf8`; an unusable `python` is `DRIVER_PYTHON_INVALID`. A `show` field is ignored: the driver runs on the hidden desktop only.
 
 ## Codes you may see
 
@@ -62,7 +62,7 @@ Report every one as it is; the caller decides. Common ones:
 
 | Code | Meaning |
 |---|---|
-| `UIA_UNAVAILABLE` | The Python that runs the driver cannot load comtypes (UI Automation) |
+| `UIA_UNAVAILABLE` / `DRIVER_PYTHON_INVALID` | The driver venv's Python cannot load comtypes (UI Automation), or the request's interpreter is unusable |
 | `UI_LOCATOR_MISS` | A Gemini label was not found; `details` has candidates and an override snippet for the caller |
 | `GEMINI_IN_USE` / `HOST_BUSY` | The user's Gemini blocks the fallback mode, or another step holds the app |
 | `CONVERSATION_MISMATCH` | The app does not show the job's conversation; nothing from the step was accepted |

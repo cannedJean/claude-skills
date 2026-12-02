@@ -46,10 +46,12 @@ class CollectGateResearchStartedTests(ResearchHarness):
         probes = []
 
         def inproc_probe(argv, **_kw):
-            self.assertEqual(argv[2:4], ["--step", "probe"])
+            i = argv.index(self.driver) + 1   # <python> -I -X utf8 <driver> --step probe ...
+            self.assertEqual(argv[1:i - 1], list(relay_step.ISOLATION_FLAGS))
+            self.assertEqual(argv[i:i + 2], ["--step", "probe"])
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = rdr.main(argv[2:], driver_factory=factory)
+                rc = rdr.main(argv[i:], driver_factory=factory)
             probes.append(out.getvalue())
             return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
 

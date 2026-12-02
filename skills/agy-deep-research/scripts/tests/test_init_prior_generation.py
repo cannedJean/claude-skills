@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from fake_venv import make_fake_venv  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -40,7 +41,7 @@ class PriorGenerationBase(unittest.TestCase):
         self.job_dir = self.jobs / "j1"
         self.relay = self.job_dir / "relay"
         self.relay.mkdir(parents=True)
-        env = mock.patch.dict(os.environ, {"AGY_DR_JOBS": str(self.jobs)})
+        env = mock.patch.dict(os.environ, {"AGY_DR_JOBS": str(self.jobs), "AGY_DR_VENV": make_fake_venv(self._tmp.name)})
         env.start()
         self.addCleanup(env.stop)
         self.kill = mock.patch.object(dr, "_kill_tracer_pid", return_value=False)

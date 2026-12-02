@@ -32,7 +32,7 @@ Every job subcommand takes `--job` (aliases `--job-dir`, `-j`).
 
 `compose-prompt`, `init`, `plan`, `edit`, `approve`, `auto`, `collect` also accept `--agy-model`, `--agy-effort`, `--gemini-model`. `plan`, `edit`, `approve`, `auto`, `collect` accept `--dr-skill-dir` (override the agy skill dir). No subcommand has a `--show` or `--browser` option.
 
-`doctor`, `signin` and `app close` re-run themselves in the driver venv when the current Python lacks the pinned comtypes (`AGY_DR_REEXEC` marks the child).
+`doctor`, `signin` and `app close` re-run themselves in the driver venv when the current Python lacks the pinned comtypes (`AGY_DR_REEXEC` marks the child). Every job step (`plan`, `edit`, `approve`, `auto`, and `collect` when it starts a relay step) names the venv's interpreter in `relay/request.json` (`python`), and the relay runs the driver with it, isolated; without the venv the step refuses with `UIA_UNAVAILABLE` before anything starts.
 
 ## Timeouts
 

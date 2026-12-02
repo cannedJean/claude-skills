@@ -1227,6 +1227,20 @@ def uia_check(vdir: Path | None = None) -> dict:
     return rec
 
 
+def driver_python() -> str:
+    """request.json's `python` for every job step (spec 8 / 20.12): the skill venv's interpreter, which has the pinned
+    comtypes; relay_step runs the driver and its probe with it, isolated. A missing or incomplete venv (a file check,
+    nothing is executed) refuses the step with UIA_UNAVAILABLE before any relay or tracer starts: the job is not
+    changed."""
+    chk = uia_check()
+    if not chk["ok"]:
+        die("the UI Automation driver venv is missing or incomplete; no relay step was started", 3,
+            code="UIA_UNAVAILABLE", setup_command=setup_command(),
+            checks={"python": chk["python"], "comtypes": chk["comtypes"], "pin": chk["pin"]},
+            hint="with the user's consent run `setup --with-venv`, then repeat the step (nothing was changed)")
+    return os.path.abspath(str(venv_python(Path(chk["venv"]))))
+
+
 def _run_command(argv: list, env: dict | None = None) -> int:
     return subprocess.run(argv, env=env).returncode
 
@@ -2818,6 +2832,7 @@ def finalize_completed_report(
 
 # --------------------------------------------------------------------------- lifecycle subcommands
 def cmd_plan(a) -> int:
+    driver_py = driver_python()   # before the job is touched: UIA_UNAVAILABLE without the venv
     if not a.job and (getattr(a, "prompt", None) or getattr(a, "prompt_file", None)):
         job_id, _, _ = _init_job_internal(a)
         a.job = job_id
@@ -2845,6 +2860,7 @@ def cmd_plan(a) -> int:
         "step": "plan",
         "seq": seq,
         "driver": str(dr_skill_dir / "scripts" / "run_deep_research.py"),
+        "python": driver_py,
         "prompt_file": str(job_dir / "prompt.md"),
         "deadline": eff_deadline,
         "gemini_model": job["gemini_model"],
@@ -2939,6 +2955,7 @@ def cmd_edit(a) -> int:
             2,
             code="EDIT_INVALID_STATE",
         )
+    driver_py = driver_python()   # before the job is touched: UIA_UNAVAILABLE without the venv
     _sync_job_model_settings(job, a)
     resume_url = require_conversation_url(job, "edit")
     feedback_raw = resolve_text_input(a.feedback, a.feedback_file, "feedback")
@@ -2964,6 +2981,7 @@ def cmd_edit(a) -> int:
         "step": "edit",
         "seq": seq,
         "driver": str(dr_skill_dir / "scripts" / "run_deep_research.py"),
+        "python": driver_py,
         "resume_url": resume_url,
         "feedback_file": str(feedback_path),
         "deadline": eff_deadline,
@@ -3078,6 +3096,7 @@ def cmd_approve(a) -> int:
     clean_reason = enforce_approval_gate(job_dir, job, a.reason)
     _sync_job_model_settings(job, a)
     resume_url = require_conversation_url(job, "approve")
+    driver_py = driver_python()   # before the job is touched: UIA_UNAVAILABLE without the venv
     _settle_previous_fg_tracer(job_dir, job, a, status=job.get("status"))
 
     seq = int(job.get("seq") or 0) + 1
@@ -3107,6 +3126,7 @@ def cmd_approve(a) -> int:
         "seq": seq,
         "mode": "detach",
         "driver": str(dr_skill_dir / "scripts" / "run_deep_research.py"),
+        "python": driver_py,
         "resume_url": resume_url,
         "expected_url": resume_url,
         "expected_plan_count": int(job.get("plan_count") or 1),
@@ -3412,6 +3432,7 @@ def cmd_collect(a) -> int:
     if adopt_pinned_conversation(job_dir, job):   # e.g. an auto run that timed out or died after binding its new chat
         save_job(job_dir, job)
     resume_url = require_conversation_url(job, "collect")
+    driver_py = driver_python()   # before the job is touched: UIA_UNAVAILABLE without the venv
     # the saved tracer of this seq (e.g. an `approve --no-wait` whose worker died) is stopped and enforced before a
     # new collect relay and tracer overwrite job["fg_tracer"]: its violation fails the job as at the end of its step
     _settle_previous_fg_tracer(job_dir, job, a)
@@ -3432,6 +3453,7 @@ def cmd_collect(a) -> int:
         "seq": seq,
         "mode": "detach" if is_detach else "wait",
         "driver": str(dr_skill_dir / "scripts" / "run_deep_research.py"),
+        "python": driver_py,
         "resume_url": resume_url,
         "output": str(staged_report_path(job_dir, seq)),
         "timeout": timeout_sec,
@@ -3621,6 +3643,7 @@ def _stop_prior_generation_fg_tracer(a) -> dict | None:
 
 
 def run_cmd_auto(a) -> int:
+    driver_py = driver_python()   # before any job dir is made: UIA_UNAVAILABLE without the venv
     prior_fg = _stop_prior_generation_fg_tracer(a)
     job_id, job_dir, job = _init_job_internal(a)
     if prior_fg is not None:   # recorded on the new generation (a violated one was refused above)
@@ -3658,6 +3681,7 @@ def run_cmd_auto(a) -> int:
         "seq": seq,
         "mode": "detach",
         "driver": str(dr_skill_dir / "scripts" / "run_deep_research.py"),
+        "python": driver_py,
         "prompt_file": str(job_dir / "prompt.md"),
         "output": str(staged_report_path(job_dir, seq)),
         "timeout": timeout_sec,

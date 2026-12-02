@@ -17,6 +17,7 @@ Claude Code (orchestrator, plan and report reviewer)
   │     agy may run exactly: python "<dr skill dir>/scripts/relay_step.py" --job "<job dir>"
   │
   ├─ 3. scripts/relay_step.py (stdlib): turns <job>/relay/request.json into ONE driver run, writes relay/result.json
+  │     runs the driver and its probe with request.json's `python` (the driver venv, comtypes) as `<python> -I -X utf8`
   │     approve / collect / auto with mode "detach": starts a worker through WMI, writes relay/started.json, returns
   │     probes the conversation read-only before approve and collect (driver --step probe)
   │
@@ -114,7 +115,6 @@ Root: `%LOCALAPPDATA%\agy-deep-research\jobs\<job_id>` (Windows), `$XDG_CACHE_HO
 
 ## Known limitations
 
-- **Job steps need comtypes in the relay's Python.** The relay runs the driver with its own interpreter (the `python` agy invokes), not the driver venv; only `doctor`, `signin` and `app close` re-run themselves in the venv. Without comtypes there, every job step fails with `UIA_UNAVAILABLE`. Do not install anything into the system Python without the user's approval; report it.
 - **WMI spawn window.** A relay worker started through WMI in the instant before its `<step>_worker.log` exists is not detectable: `approve` / `auto` then report `RELAY_NO_WORKER` although a worker may run unmeasured.
 - **No COM call timeouts in `doctor`, `signin` and `app close`.** A hung UI Automation call hangs the command; stop it, then check `app status`.
 - **No conversation re-entry.** Nothing opens a job's conversation again once the hidden instance left it (app-mode.md, "Lifetime").

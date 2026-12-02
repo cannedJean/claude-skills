@@ -89,7 +89,6 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 
 ## Known limitations
 
-- **comtypes in the relay's Python.** The relay starts the driver with its own interpreter (the `python` agy runs), not the driver venv; only `doctor`, `signin` and `app close` re-run in the venv. Job steps therefore fail with `UIA_UNAVAILABLE` unless comtypes loads in that Python. Report it; installing into the system Python needs the user's approval.
 - **WMI spawn window.** On the WMI spawn path, a worker started in the instant before its `relay/<step>_worker.log` exists is not detectable: `approve` / `auto` report `RELAY_NO_WORKER` although such a worker may run unmeasured.
 - **No COM call timeouts** in `doctor`, `signin` and `app close`.
 - **No conversation re-entry.** Nothing opens a job's conversation again once the hidden instance left it; only the research wait's single stall recovery returns to it, through a sidebar link that must be visible.

@@ -247,8 +247,10 @@ class RelayProbeTestCase(unittest.TestCase):
             info = relay_step.probe_page(req, sys.executable)
         argv = run.call_args[0][0]
         self.assertEqual(argv[0], sys.executable)
-        self.assertTrue(argv[1].endswith("run_deep_research.py"))
-        self.assertEqual(argv[2:4], ["--step", "probe"])
+        n = 1 + len(relay_step.ISOLATION_FLAGS)   # the probe runs isolated: <python> -I -X utf8 <driver>
+        self.assertEqual(argv[1:n], list(relay_step.ISOLATION_FLAGS))
+        self.assertTrue(argv[n].endswith("run_deep_research.py"))
+        self.assertEqual(argv[n + 1:n + 3], ["--step", "probe"])
         self.assertIn("--resume-url", argv)
         self.assertNotIn("-c", argv)
         self.assertNotIn("http://127.0.0.1:1", argv)

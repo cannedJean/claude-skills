@@ -16,6 +16,10 @@ too, so nothing the plan says passes through a language model's transcription.
 request.json fields
   step            plan | edit | approve | collect | auto | probe
   driver          absolute path of run_deep_research.py (optional: next to this file, then the agy install)
+  python          absolute path of the driver venv's interpreter (deep_research.py writes it for every job step);
+                  the driver and the probe run as `<python> -I -X utf8 <driver> ...`. Validated (absolute, an existing
+                  python executable outside the job dir), else DRIVER_PYTHON_INVALID; only a request without the
+                  field runs this relay's own interpreter (isolated too)
   prompt_file     plan:            UTF-8 file with the exact research prompt
   feedback_file   edit:            UTF-8 file with the plan modification instructions
   resume_url      edit/approve/collect: the conversation URL returned by the plan step
@@ -203,6 +207,12 @@ REPORT_TIMEOUT = 1200
 PROMPT_ARGV_CAP = 28000
 REPORT_MIN_CHARS = 400
 RETRY_ONCE = ("DEEP_RESEARCH_TOGGLE_NOT_FOUND",)   # transient right after the driver opens a new chat (seen live)
+# the driver and the probe run isolated (no user site, no PYTHON* env, no cwd on sys.path) in UTF-8 mode (-I drops the
+# PYTHONUTF8 / PYTHONIOENCODING the relay sets)
+ISOLATION_FLAGS = ("-I", "-X", "utf8")
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?w?(?:\.exe)?$", re.IGNORECASE)
+DRIVER_PYTHON_HINT = ("the job's request names the skill venv's interpreter, and it is not usable: run `deep_research.py "
+                      "setup --with-venv` (with the user's consent), then repeat the step from deep_research.py")
 
 # (substring of the driver's stderr/stdout, code, exit code, hint) - first match wins
 FAILURES = [
@@ -341,6 +351,40 @@ def resolve_driver(req):
     raise Fail("DRIVER_NOT_FOUND", f"{DRIVER} not found", 3, "install the local-gemini-deep-research skill or set request.driver")
 
 
+def _inside(path, root):
+    try:
+        p = os.path.normcase(os.path.realpath(path))
+        r = os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([p, r]) == r
+    except (OSError, ValueError):
+        return True   # cannot tell: fail closed
+
+
+def resolve_python(req, job):
+    """The interpreter the driver and the probe run with (spec 8 / 20.12): request.json's `python` (deep_research.py
+    names the skill venv's interpreter, which has the pinned comtypes), validated: absolute, an existing file named
+    like a python executable, outside the job dir (agy can write there). A request that names an interpreter failing
+    validation is DRIVER_PYTHON_INVALID (never a silent fall back); only a request without the field (an older
+    orchestrator) runs this relay's own interpreter. Either way the run is isolated (ISOLATION_FLAGS)."""
+    if "python" not in req or req.get("python") is None:
+        return [sys.executable, *ISOLATION_FLAGS]
+    py = req.get("python")
+    why = None
+    if not isinstance(py, str) or not py.strip():
+        why = "is not a path"
+    elif not os.path.isabs(py):
+        why = "is not an absolute path"
+    elif not os.path.isfile(py):
+        why = "does not exist"
+    elif not _PYTHON_EXE_RE.match(os.path.basename(py)):
+        why = "is not a python executable"
+    elif job and _inside(py, job):
+        why = "is inside the job directory"
+    if why:
+        raise Fail("DRIVER_PYTHON_INVALID", f"request python {why}; the driver was not started", 3, DRIVER_PYTHON_HINT)
+    return [os.path.abspath(py), *ISOLATION_FLAGS]
+
+
 def driver_features(driver):
     src = read_text(driver)
     return {"prompt_file": '"--prompt-file"' in src, "edit_prompt_file": '"--edit-prompt-file"' in src, "step": '"--step"' in src}
@@ -358,7 +402,9 @@ def text_arg(features, feat_key, flag_file, flag_text, path, what):
 
 
 def probe_page(req, py, timeout=45, job=None):
-    """Read-only look at the conversation through the driver's `--step probe` (it settles the page on req.resume_url).
+    """Read-only look at the conversation through the driver's `--step probe` (`py`: the interpreter, or the argv
+    prefix resolve_python returned; a bare interpreter runs isolated too). The probe binds the page only when the app
+    already shows req.resume_url's conversation; it never navigates.
     Returns the driver's {"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str} plus
     `active_confirm` (1/0) for the gates below, or {"error": ...} when the probe failed (non-zero exit or no JSON).
     A driver that does not print research_started reads as False (the old gate: the start button alone)."""
@@ -366,7 +412,7 @@ def probe_page(req, py, timeout=45, job=None):
         driver = resolve_driver(req)
     except Fail as e:
         return {"error": f"{e.code}: {e.message}"}
-    argv = [py, driver, "--step", "probe"]
+    argv = (list(py) if isinstance(py, (list, tuple)) else [py, *ISOLATION_FLAGS]) + [driver, "--step", "probe"]
     if req.get("resume_url"):
         argv += ["--resume-url", req["resume_url"]]
     if job and '"--job-dir"' in read_text(driver):   # the driver reads this job's job.json / relay/driver_state.json
@@ -766,8 +812,9 @@ def do_step(job, req, relay_dir, result_path):
     if step not in ("plan", "edit", "approve", "collect", "auto", "probe"):
         raise Fail("BAD_REQUEST", f"unknown step '{step}'", 5)
     driver = resolve_driver(req)
+    py = resolve_python(req, job)   # before any probe or driver run: a bad interpreter fails closed
     if step == "probe":
-        info = probe_page(req, req.get("python") or sys.executable, job=job)
+        info = probe_page(req, py, job=job)
         res = base_result(req)
         res.update({"status": "probed" if not info.get("error") else "error", "probe": info})
         if info.get("error"):
@@ -777,7 +824,6 @@ def do_step(job, req, relay_dir, result_path):
     feats = driver_features(driver)
     if not feats["step"]:
         raise Fail("DRIVER_TOO_OLD", "this run_deep_research.py has no --step mode", 3, "update the local-gemini-deep-research skill")
-    py = req.get("python") or sys.executable
     seq = int(req.get("seq") or 1)
     probe_info = None
     prev = None
@@ -796,7 +842,7 @@ def do_step(job, req, relay_dir, result_path):
     prefix = f"{step}_{seq}"
     out_log = os.path.join(relay_dir, prefix + ".stdout.txt")
     err_log = os.path.join(relay_dir, prefix + ".stderr.txt")
-    argv = [py, driver]
+    argv = [*py, driver]
     if step == "plan":
         if not req.get("prompt_file"):
             raise Fail("BAD_REQUEST", "plan needs prompt_file", 5)

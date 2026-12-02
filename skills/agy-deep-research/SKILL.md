@@ -107,7 +107,7 @@ $DR auto --job quick-scan --prompt-file prompt.md --goal-file goal.md --out ./re
 | Code (exit) | Meaning | Do |
 |---|---|---|
 | `GIT_REPO_ESCAPE` / `IDENTICAL_PROMPT_AND_GOAL` / `FEEDBACK_INTERROGATIVE_DENIED` / `APPROVAL_GATE_REASON_TOO_SHORT` (5) | Bad input | Bare `--job` id; distinct goal checklist; imperative feedback; reason of 20+ characters |
-| `UIA_UNAVAILABLE` (3) | No driver venv / comtypes | Step 2 of setup, with consent |
+| `UIA_UNAVAILABLE` (3) | No driver venv / comtypes (job steps refuse before anything starts) | Step 2 of setup, with consent |
 | `UI_LOCATOR_MISS` (3) | A Gemini label changed | Show the user `candidates` and `override_snippet`; with consent put it in `locators.local.json`, `doctor`, then repeat |
 | `GEMINI_IN_USE` (3) | Fallback D1 needed while the user's Gemini runs | Ask the user to quit their Gemini app, or wait; then repeat |
 | `HOST_BUSY` (3) | Another step, `doctor` or `signin` holds the instance | Wait for it; `app status` |

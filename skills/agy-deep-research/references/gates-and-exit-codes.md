@@ -84,7 +84,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | Code | Exit | Meaning | Next |
 |---|---|---|---|
 | `UNSUPPORTED_PLATFORM` | 4 | Not Windows | Stop |
-| `UIA_UNAVAILABLE` | 4 in `preflight`, else 3 | No driver venv / pinned comtypes (`setup_command`), or comtypes cannot load in the Python that runs the driver | With consent `setup --with-venv`; in a job step see troubleshooting.md, "Known limitations" |
+| `UIA_UNAVAILABLE` | 4 in `preflight`, else 3 | No driver venv / pinned comtypes (`setup_command`), or comtypes cannot load in the Python that runs the driver. A job step (`plan`, `edit`, `approve`, `collect` that would start a relay, `auto`) checks the venv first and refuses before any relay or tracer starts; the job is unchanged | With consent `setup --with-venv`, then repeat the step |
 | `APP_NOT_INSTALLED` | 4 in `preflight`, else 3 | No Gemini stub or `app-<version>` folder | The user installs the Gemini desktop app |
 | `UIA_SETUP_FAILED` | 3 | venv creation or the hash-pinned install failed (`failed`, `exit_code`) | Show the user; no other install route |
 | `BUNDLED_SCRIPT_MISSING` | 3 | This skill's copy is incomplete | Restore the skill files |
@@ -109,6 +109,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | `OUTPUT_NOT_CLEARED` | 3 | A file already at the staged report path could not be moved aside (to `relay/preexisting_<seq>.report.md`); the driver was not started | Report it. Nothing ran in Gemini. After `collect`: collect again once the file is gone. After `approve` / `auto` the job is `error`: `plan` again or a new job |
 | `DEADLINE` | 3 | The relay killed the driver at its deadline | A plan step: a new `plan`; a research: collect later |
 | `DRIVER_CRASH` / `DRIVER_ARGS_REJECTED` / `DRIVER_TOO_OLD` / `DRIVER_NOT_FOUND` / `CMDLINE_TOO_LONG` | 3 | The driver copy is broken, old or missing, or rejected its arguments | `setup`, `preflight` until `in_sync`; then repeat |
+| `DRIVER_PYTHON_INVALID` | 3 | `request.json`'s `python` (the driver venv's interpreter) is not absolute, missing, not a python executable, or inside the job dir; neither the probe nor the driver ran | With consent `setup --with-venv`; repeat the step |
 | `BAD_REQUEST` / `PROMPT_TOO_LONG` | 5 | Malformed `relay/request.json`, or text too long for an old driver | `setup`; report |
 | `UIA_DRIVER_NOT_IMPLEMENTED`, `GEMINI_PAGE_NOT_FOUND`, `UI_SELECTOR_TIMEOUT`, `NO_CONFIRM_BUTTON`, `REPORT_TIMEOUT`, `DRIVER_STDIN_WAIT` | 2 / 3 | Text patterns of an outdated driver copy | `setup` until `preflight` shows `in_sync`; then repeat |
 
@@ -124,7 +125,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | `HOST_DESKTOP_LOST` | 3 | The tool's instance or its hidden desktop vanished mid-step | Tell the user; `app status`. The job's conversation can no longer be reached by this skill |
 | `HOST_REFUSED` | 3 | A refusal by the host guard (e.g. a target under the app folder) | Report |
 | `DEADLINE_TOO_SHORT` | 3 | `--deadline` / `--timeout` leaves too little for the step's own waits | Use the defaults |
-| `UIA_UNAVAILABLE` | 3 | comtypes cannot load where the driver runs | troubleshooting.md, "Known limitations" |
+| `UIA_UNAVAILABLE` | 3 | comtypes cannot load where the driver runs (the venv is incomplete) | With consent `setup --with-venv`; repeat |
 | `UI_LOCATOR_MISS` | 3 | A label was not found as expected (`details`: `locator`, `candidates`, `override_snippet`, `hint`) | troubleshooting.md, "Locator drift"; check `prompt_sent` before repeating a `plan` |
 | `LOCATOR_CONFIG_ERROR` | 3 | `locators.local.json` is invalid (only `version` and `locators` are allowed) | With consent fix or remove the override |
 | `UI_ACTION_FAILED` / `UI_TIMEOUT` / `UIA_BACKEND_ERROR` / `DRIVER_ERROR` | 3 | A UI action or read failed, or a driver bug (`details`) | Report; `doctor`. After `approve` a failed start click may have landed: collect later |

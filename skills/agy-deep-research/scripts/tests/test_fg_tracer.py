@@ -13,6 +13,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+from fake_venv import make_fake_venv  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -838,7 +839,8 @@ class OrchestratorTracerTests(unittest.TestCase):
         (self.job_dir / "prompt.md").write_text("Analyze distributed consensus protocols.\n", encoding="utf-8")
         (self.job_dir / "goal.md").write_text("Compare Raft and Paxos throughput and latency.\n", encoding="utf-8")
         self.write_job(status="initialized", seq=0)
-        env = mock.patch.dict(os.environ, {"AGY_DR_JOBS": str(self.jobs), "AGY_DR_POLL_INTERVAL": "0.01"})
+        env = mock.patch.dict(os.environ, {"AGY_DR_JOBS": str(self.jobs), "AGY_DR_POLL_INTERVAL": "0.01",
+                                           "AGY_DR_VENV": make_fake_venv(self.tmp)})
         env.start()
         self.addCleanup(env.stop)
 
