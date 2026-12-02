@@ -28,7 +28,8 @@ request.json fields
   env             {NAME: value} added to the driver's environment (a detached worker does not inherit the caller's)
   (an old request's endpoint field `cdp_url` is ignored)
 
-`collect` never starts a research: before running the driver it probes the page (read-only: the driver's
+`collect` never starts a research: the driver's `--step collect` never invokes anything but the stall recovery
+(app menu reload + return link), and before running it the relay probes the page (read-only: the driver's
 `--step probe`, which prints {"start_enabled": bool, "plan_cards": int, "url": str}) and refuses with COLLECT_WOULD_START when the plan
 card still has an active start button. approve's PLAN_CHANGED gate compares `plan_cards` with the request's
 `expected_plan_count` (both count plan-control turns: turns holding any plan control, a startless one included). `probe` only runs that read-only probe and writes it to result.json.
@@ -42,7 +43,10 @@ REPORT_PROVENANCE_MISSING; a report file left over from an earlier run is never 
 
 result.json: status (plan_ready | plan_revised | completed | started | error), code, message, hint, rc, event, url,
 conversation_id, report_title, plan, plan_count, edit_button_clicked, confirm_clicked, app_status, navigated,
-report_file, report_chars, sources_count, elapsed_s, stdout_log, stderr_log, pid. (R6 foreground tracing is
+report_file, report_chars, sources_count, elapsed_s, stdout_log, stderr_log, pid. approve / collect / auto also carry
+the research meta the driver printed on its last `[RESEARCH_META] {...}` line before the report block (success and
+error alike, whitelisted keys only, scrubbed): host_mode, switches, longest_no_change_s, recoveries,
+research_completion_verified, report_warnings. (R6 foreground tracing is
 performed by deep_research.py on the user's default desktop, never by relay_step.py under agy's hidden exebox
 desktop.) For a completed report `url` / `conversation_id` are the driver's provenance (where the report came
 from), never a later look at the page.
@@ -151,6 +155,9 @@ APP_STATUS_RE = re.compile(r"status=([a-z_]+)")
 PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "      # printed by the driver right before the report block
 CONVERSATION_PREFIX = "[CONVERSATION] "          # printed by the driver as soon as the step's conversation is bound
 DRIVER_ERROR_PREFIX = "[DRIVER_ERROR] "          # the driver's error record on stderr: {"code", "message", "details", "exit_code"}
+RESEARCH_META_PREFIX = "[RESEARCH_META] "        # the driver's research meta (approve / collect / auto), before the report
+RESEARCH_META_KEYS = ("host_mode", "switches", "longest_no_change_s", "recoveries", "research_completion_verified",
+                      "report_warnings")
 STEP_DEADLINE_ENV = "AGY_DR_STEP_DEADLINE"     # the deadline this relay gives the driver run (s); the driver fits its waits in it
 # every code the UI Automation driver may put in a [DRIVER_ERROR] record (run_deep_research.py; tests keep them in step)
 DRIVER_ERROR_CODES = frozenset({
@@ -162,7 +169,7 @@ DRIVER_ERROR_CODES = frozenset({
     "APP_NOT_INSTALLED", "UIA_UNAVAILABLE", "LOCATOR_CONFIG_ERROR", "UIA_BACKEND_ERROR", "DRIVER_ERROR",
     "UIA_DRIVER_NOT_IMPLEMENTED", "DRIVER_STATE_MISMATCH", "DEADLINE_TOO_SHORT",
     "ALREADY_STARTED", "PLAN_CARD_STALE", "RESEARCH_NOT_STARTED", "RESEARCH_STALLED", "RECOVERY_UNAVAILABLE",
-    "RESEARCH_TIMEOUT", "UNEXPECTED_SURFACE",
+    "RESEARCH_TIMEOUT", "UNEXPECTED_SURFACE", "REPORT_EMPTY",
 })
 DRIVER_ERROR_HINT = ("the driver reported this code (see its details and the stderr log); the caller decides, and a step "
                      "that already sent a prompt or feedback is never re-run")
@@ -174,6 +181,7 @@ PLAN_MISMATCH_HINT = ("the shared Gemini page moved to another conversation duri
                       "The caller repeats the step once no other job is driving the Gemini app (plan: the job has no reviewed "
                       "plan yet; edit: the reviewed plan is unchanged unless prompt_sent is true)")
 PLAN_DEADLINE = 420
+RESEARCH_DEADLINE_MARGIN = 180   # approve / collect: the driver is killed at timeout + this (setup, start, extraction)
 REPORT_TIMEOUT = 1200
 PROMPT_ARGV_CAP = 28000
 REPORT_MIN_CHARS = 400
@@ -605,6 +613,23 @@ def parse_provenance(stdout):
     return data if isinstance(data, dict) else None
 
 
+def parse_research_meta(stdout):
+    """The whitelisted, scrubbed fields of the driver's LAST `[RESEARCH_META] {...}` line before the report block
+    (the report body may quote anything) -> dict (empty when there is none)."""
+    for line in reversed(before_report(stdout or "").splitlines()):
+        s = line.strip()
+        if not s.startswith(RESEARCH_META_PREFIX):
+            continue
+        try:
+            data = json.loads(s[len(RESEARCH_META_PREFIX):])
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return scrub_text({k: data[k] for k in RESEARCH_META_KEYS if k in data})
+    return {}
+
+
 def probe_conversation_mismatch(req, probe_info):
     """None, or why the probe left the page on another conversation than resume_url's ('current' is not judged)."""
     want = conversation_id_from_url(req.get("resume_url"))
@@ -703,8 +728,9 @@ def do_step(job, req, relay_dir, result_path):
         if not req.get("resume_url") or not req.get("output"):
             raise Fail("BAD_REQUEST", f"{step} needs resume_url and output", 5)
         timeout = int(req.get("timeout") or REPORT_TIMEOUT)
-        argv += ["--step", "approve", "--resume-url", req["resume_url"], "--output", req["output"], "--timeout", str(timeout)]
-        deadline = timeout + 180
+        # collect runs the driver's own collect step: it never clicks (only the stall recovery acts)
+        argv += ["--step", step, "--resume-url", req["resume_url"], "--output", req["output"], "--timeout", str(timeout)]
+        deadline = timeout + RESEARCH_DEADLINE_MARGIN
         allow_missing = True if step == "collect" else bool(req.get("allow_missing_confirm"))
         if step == "approve":
             # settle the tab on the conversation and make sure the card the caller approved is the one on screen
@@ -779,6 +805,8 @@ def do_step(job, req, relay_dir, result_path):
         err = classify(run, step)
     res = base_result(req, run)
     res.update({"stdout_log": out_log, "stderr_log": err_log, "retried": retried})
+    if step in ("approve", "collect", "auto"):   # on success and on error alike
+        res.update(parse_research_meta(run.stdout))
     pinned = run.conversation or {}
     if pinned:   # the conversation this run bound, on every result (errors too), so the caller can collect later
         res.update({"conversation_id": pinned["conversation_id"], "conversation_url": pinned["url"]})

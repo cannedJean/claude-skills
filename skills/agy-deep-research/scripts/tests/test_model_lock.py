@@ -7,7 +7,7 @@ different default (observed: 'Flash') that the driver would then "fix" mid-run.
 
 UI Automation path (replaces the Playwright page tests): the plan step calls steps.select_mode
 once, before the send; edit / probe never call it and never act on the mode button or its items;
-approve / collect run nothing at all yet (UIA_DRIVER_NOT_IMPLEMENTED). The thinking level is chosen
+approve / collect bind the existing conversation and never open the model menu either. The thinking level is chosen
 only inside the `thinking_menu` submenu (locator names 사고 수준 / Thinking level), so a per-response
 'show thinking' toggle can never be taken for it.
 """
@@ -44,14 +44,22 @@ class TestModelLock(DriverHarness):
         self.assertLess(a.index(self.mode_acts(tree)[-1]), a.index(("act", "b_send", "invoke")))
 
     def test_approve_on_existing_conversation_does_not_touch_model(self):
+        from test_plan_steps import cfg
+        self.write_state(step="plan", cancel="cancel_button", cards=1, url=BOUND, host_mode="D2")
         for step in ("approve", "collect"):
             with self.subTest(step=step):
                 tree = AutoTree(load("plan_flow_edit_two_cards.json"))
-                with patch.object(rdr.steps, "select_mode") as sm:
-                    rc, _, _ = self.run_main(["--step", step, "--resume-url", BOUND], tree)
-                self.assertEqual(rc, 3)
+
+                def make(args, t=tree):
+                    return rdr.DriverParts(host=self.host, open_tree=lambda s: t, locs=locs(),
+                                           step_config=cfg(max_wait_s=60, approve_verify_s=5))
+                with patch.object(rdr.steps, "select_mode") as sm,                         patch.object(rdr.steps, "ensure_fresh_chat") as fresh:
+                    rc, out, err = self.run_main(["--step", step, "--resume-url", BOUND], factory=make)
+                self.assertEqual(rc, 2, (out, err))   # the fixture never starts a research
                 sm.assert_not_called()
-                self.assertEqual(tree.actions, [])
+                fresh.assert_not_called()
+                self.assertEqual(self.mode_acts(tree), [])
+                self.assertEqual([a for a in acts(tree) if a[1] != "plan1_start"], [])
 
     def test_edit_step_does_not_touch_model(self):
         tree = AutoTree(load("plan_flow_edit_two_cards.json"))

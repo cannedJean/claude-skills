@@ -542,11 +542,15 @@ class PrivacyTests(DriverHarness):
         self.assert_clean(out + err)
 
 
-class NotImplementedStepTests(DriverHarness):
-    def test_approve_collect_auto_still_exit_3(self):
-        for argv in (["--step", "approve", "--resume-url", BOUND], ["--step", "collect", "--resume-url", BOUND],
-                     ["--step", "auto", "--prompt", "topic"], ["--resume-url", BOUND]):
-            with self.subTest(argv=argv):
+class DispatchTests(DriverHarness):
+    """approve / collect / auto run on UIA now (test_driver_research.py); a step without a handler still touches
+    nothing and exits 3."""
+
+    def test_a_step_without_a_handler_exits_3_and_touches_nothing(self):
+        for step, argv in (("approve", ["--step", "approve", "--resume-url", BOUND]),
+                           ("collect", ["--step", "collect", "--resume-url", BOUND]),
+                           ("auto", ["--step", "auto", "--prompt", "topic"])):
+            with self.subTest(step=step), mock.patch.dict(rdr.STEP_HANDLERS, {step: None}):
                 rc, out, err = self.run_main(argv, AutoTree(load("plan_flow_ko.json")))
                 self.assertEqual(rc, 3)
                 self.assertEqual(self.last_json(out), rdr.DRIVER_NOT_IMPLEMENTED)
@@ -560,7 +564,7 @@ class NotImplementedStepTests(DriverHarness):
     def test_dispatch_table_names_every_step(self):
         self.assertEqual(set(rdr.STEP_HANDLERS), {"plan", "edit", "probe", "approve", "collect", "auto"})
         for name in ("approve", "collect", "auto"):
-            self.assertIsNone(rdr.STEP_HANDLERS[name])
+            self.assertTrue(callable(rdr.STEP_HANDLERS[name]), name)
 
     def test_old_page_code_is_gone(self):
         for name in ("run_flow", "wait_for_new_plan", "apply_plan_edit", "wait_for_report_completion",

@@ -11,8 +11,24 @@ Runs one step on the Gemini desktop app through Windows UI Automation on the too
   probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "url": str} (an active start
           button on any plan card, the number of plan-control turns, i.e. turns holding any plan control, a startless
           one included - the same count as `plan_count` above -, the bound conversation's URL).
-  approve, collect, auto: not written yet; print {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"} and exit 3
-          without touching the app.
+  approve on --resume-url, only with this job's reviewed driver state for that URL (relay/driver_state.json from the
+          plan/edit step; else PLAN_CARD_STALE before anything is touched): `[CONVERSATION]`, then steps.approve with
+          expect_cards = the reviewed plan-control turn count, printing `Clicking '연구 시작'` right before its single
+          plan_start Invoke and `Deep Research is running in the background` once a progress signal is seen; then
+          the research path below.
+  collect on --resume-url: `[CONVERSATION]`, then the research path. Never invokes anything but the stall recovery.
+  auto    the plan path (prints the `--- [Research Plan] ---` block, no PLAN_REVIEW_HOOK block, saves the driver
+          state), then approve with expect_cards = the plan's count, then the research path. The plan_start Invoke
+          lives in steps.approve only.
+  research path (approve / collect / auto): steps.wait_research with `[Ns] Progress: <text>` lines and
+          steps.recover_conversation as its one stall recovery; when the wait ended, one `[RESEARCH_META] {json}` line
+          {host_mode, switches (allowed switch NAMES on the running browser's command line, never a value),
+          longest_no_change_s, recoveries, research_completion_verified (False on D1, else True only when the wait
+          completed), report_warnings (structural_check, success only)} - also before the error record when the wait
+          or the extraction failed. Then steps.extract_report (re-binds the job URL exactly; CONVERSATION_MISMATCH /
+          REPORT_EMPTY print and write nothing), the scrubbed Markdown to --output (atomic), the META line,
+          `[REPORT_PROVENANCE] {conversation_id, url, report_title}` as the last line before
+          `=== DEEP RESEARCH REPORT START ===`, the report, `=== DEEP RESEARCH REPORT END ===`.
 
 Every step holds the host lock (HOST_BUSY when another step holds it) and touches host.json after success. A failure
 prints one JSON line {"status": "error", "code", "message"?, "details"?} on stdout and the same record, with
@@ -48,7 +64,7 @@ import relay_step  # noqa: E402  (shared constants only: deadline, error-record 
 import steps  # noqa: E402
 import uia_backend  # noqa: E402  (imports no comtypes: load_com() does, after the desktop switch)
 
-DRIVER_NOT_IMPLEMENTED = {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"}
+DRIVER_NOT_IMPLEMENTED = {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"}   # a step without a handler
 PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "
 CONVERSATION_PREFIX = "[CONVERSATION] "
 HOOK_START = "=== [PLAN_REVIEW_HOOK_START] ==="
@@ -57,12 +73,23 @@ PLAN_BLOCK_START = "--- [Research Plan] ---"
 PLAN_BLOCK_END = "-----------------------"
 LINE_PROMPT_SENT = "Prompt submitted."               # relay: prompt_sent (the request acted on the app)
 LINE_EDIT_CLICKED = "Clicking '계획 수정' (edit-button)..."  # relay: edit_button_clicked
+LINE_CONFIRM = relay_step.LINE_CONFIRM            # relay: confirm_clicked (printed right before the plan_start Invoke)
+LINE_MONITOR = relay_step.LINE_MONITOR            # relay: monitoring (only after LINE_CONFIRM, else its guard kills us)
+META_PREFIX = relay_step.RESEARCH_META_PREFIX
+REPORT_START = relay_step.REPORT_START
+REPORT_END = relay_step.REPORT_END
 STATE_FILE = os.path.join("relay", "driver_state.json")
 DRIVER_ERROR_PREFIX = relay_step.DRIVER_ERROR_PREFIX   # stderr: the record relay_step.classify reads
 DEADLINE_ENV = relay_step.STEP_DEADLINE_ENV       # the relay's deadline for this run (seconds)
 RELAY_PLAN_DEADLINE = relay_step.PLAN_DEADLINE    # single source: the relay's default plan/edit deadline
+RELAY_RESEARCH_MARGIN = relay_step.RESEARCH_DEADLINE_MARGIN   # relay: approve/collect deadline = timeout + this
+DEFAULT_TIMEOUT_S = 1200   # --timeout default (the relay's REPORT_TIMEOUT)
 SETUP_MARGIN_S = 60    # host ensure, menus and typing before the timed waits of a plan/edit step
 MIN_CARD_WAIT_S = 60   # measured: a plan card appears about 21 s after the send
+EXTRACT_MARGIN_S = 60  # extraction, the output file and the report block after the research wait
+RECOVERY_MARGIN_S = 180  # one spec 11-12 recovery: two menu waits, the reload, the 15 s link retry and the re-bind
+MIN_RESEARCH_WAIT_S = 60  # less is not a research wait (an already complete research is held complete_hold_s)
+RESEARCH_STEPS = ("approve", "collect", "auto")
 DEFAULT_MODEL = "Pro"
 
 # exit codes (relay_step.FAILURES uses the same split): 2 = the job / caller decides, the app state is known;
@@ -73,6 +100,8 @@ JOB_LEVEL_CODES = frozenset({
     "CONVERSATION_MISMATCH", "SAFETY_BLOCKED", "GEMINI_ERROR_RESPONSE", "PLAN_TIMEOUT", "PLAN_CARD_COUNT_MISMATCH",
     "UNREVIEWED_START", "COUNTDOWN_NOT_CANCELLED", "INPUT_NOT_EMPTY", "PROMPT_READBACK_MISMATCH", "NO_PLAN_CARD",
     "MODEL_NOT_AVAILABLE", "MODEL_AMBIGUOUS", "MODEL_NOT_SELECTED", "HOST_MODE_UNAVAILABLE",
+    "ALREADY_STARTED", "PLAN_CARD_STALE", "RESEARCH_NOT_STARTED", "RESEARCH_STALLED", "RECOVERY_UNAVAILABLE",
+    "RESEARCH_TIMEOUT", "REPORT_EMPTY",
 })
 
 # Thinking-level words the menu may show for a requested level (the menu item names are read at run time; a ko
@@ -296,9 +325,9 @@ def parse_args(argv=None):
     parser.add_argument("--allow-questions", action="store_true", help="Bypass interrogative question check in --edit-prompt.")
     parser.add_argument("--output", type=str, help="Optional file path to save the resulting Markdown (plan step: the plan).")
     parser.add_argument("--review-plan", action="store_true",
-                        help="Plan Review Hook loop of the auto step (the auto step is not available in this driver yet).")
+                        help="Ignored: the auto step never runs a plan review hook (plan -> approve -> report).")
     parser.add_argument("--plan-hook", type=str,
-                        help="Plan hook command of the auto step (the auto step is not available in this driver yet).")
+                        help="Ignored: the auto step never runs a plan review hook (plan -> approve -> report).")
     parser.add_argument(
         "--step",
         choices=["auto", "plan", "edit", "approve", "collect", "probe"],
@@ -320,7 +349,9 @@ def parse_args(argv=None):
     parser.add_argument("--resume-url", type=str, help="The job's Gemini conversation URL (edit / probe / approve / collect).")
     parser.add_argument("--job-dir", type=str,
                         help="The job directory (default: the current directory, where the relay runs the driver).")
-    parser.add_argument("--timeout", type=int, default=1200, help="Max wait time in seconds for research completion (default: 1200).")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S,
+                        help="Research wait budget in seconds when the relay gives no deadline (default: 1200); "
+                             "under the relay the wait fits its deadline.")
     parser.add_argument("--show", action="store_true", help="Ignored: plan / edit / probe run on the hidden desktop only.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Validate the arguments and print the step that would run as JSON, without touching Gemini.")
@@ -344,12 +375,10 @@ def parse_args(argv=None):
             args.edit_prompt = validate_edit_instructions(args.edit_prompt, allow_questions=bool(args.allow_questions))
         except ValueError as e:
             parser.error(str(e))
-    if args.step in ("edit", "probe") and not args.resume_url:
+    if args.step in ("edit", "probe", "approve", "collect") and not args.resume_url:
         parser.error(f"--resume-url (the job's conversation URL) is required when --step {args.step} is used.")
-    if args.step == "plan" and not args.prompt:
-        parser.error("--prompt (or --prompt-file) is required when --step plan is used.")
-    if args.step == "auto" and not args.prompt and not args.resume_url:
-        parser.error("Either --prompt or --resume-url must be provided.")
+    if args.step in ("plan", "auto") and not args.prompt:
+        parser.error(f"--prompt (or --prompt-file) is required when --step {args.step} is used.")
     if args.prompt and args.compose_xml and not args.raw_prompt and not has_full_xml_prompt_structure(args.prompt):
         args.prompt = build_structured_xml_prompt(
             objective=args.prompt,
@@ -472,13 +501,13 @@ class DriverParts:
     step_config: Optional[steps.StepConfig] = None
 
 
-def step_deadline_s() -> int:
-    """The relay's deadline for this driver run (relay_step passes it in DEADLINE_ENV; default its PLAN_DEADLINE)."""
+def step_deadline_s(default: int = RELAY_PLAN_DEADLINE) -> int:
+    """The relay's deadline for this driver run (relay_step passes it in DEADLINE_ENV; else `default`)."""
     try:
         value = int(os.environ.get(DEADLINE_ENV, ""))
     except ValueError:
-        return RELAY_PLAN_DEADLINE
-    return value if value > 0 else RELAY_PLAN_DEADLINE
+        return default
+    return value if value > 0 else default
 
 
 def step_budget_s(cfg: steps.StepConfig, step: str) -> float:
@@ -490,12 +519,30 @@ def step_budget_s(cfg: steps.StepConfig, step: str) -> float:
             + cfg.cancel_verify_s + cfg.stop_timeout_s)
 
 
-def default_step_config(step: str = "plan", deadline_s: Optional[int] = None) -> steps.StepConfig:
-    """Step timeouts that fit inside the relay's deadline (which kills the driver): the plan-card wait gets what is
-    left after every other wait of the step, capped by GEMINI_DR_PLAN_MAX_WAIT. DEADLINE_TOO_SHORT when less than
-    MIN_CARD_WAIT_S would remain."""
+def research_budget_s(cfg: steps.StepConfig, step: str) -> float:
+    """Worst-case wall time of an approve / collect / auto step outside the research wait (cfg.max_wait_s): setup
+    (auto: the whole plan step budget), approve's progress check, the extraction, and one recovery's overrun when
+    the wait is long enough for a stall to trigger it."""
+    before = step_budget_s(cfg, "plan") if step == "auto" else SETUP_MARGIN_S
+    if step in ("approve", "auto"):
+        before += cfg.approve_verify_s
+    return before + EXTRACT_MARGIN_S + (RECOVERY_MARGIN_S if cfg.max_wait_s > cfg.stall_s else 0)
+
+
+def default_step_config(step: str = "plan", deadline_s: Optional[int] = None,
+                        timeout_s: Optional[int] = None) -> steps.StepConfig:
+    """Step timeouts that fit inside the relay's deadline (which kills the driver).
+
+    plan / edit: the plan-card wait gets what is left after every other wait of the step, capped by
+    GEMINI_DR_PLAN_MAX_WAIT; DEADLINE_TOO_SHORT when less than MIN_CARD_WAIT_S would remain.
+    approve / collect / auto: the research wait (max_wait_s) gets what is left of the deadline (default when the
+    relay gives none: `timeout_s` + the relay's margin for that step) after research_budget_s; auto's plan part
+    gets the card wait of a plan step under the relay's plan deadline. stall_s and complete_hold_s stay the
+    StepConfig defaults. DEADLINE_TOO_SHORT when less than MIN_RESEARCH_WAIT_S would remain."""
     cfg = steps.StepConfig(cancel_verify_s=5, ui_timeout_s=15, bind_timeout_s=60, turn_timeout_s=60,
                            stop_timeout_s=60)
+    if step in RESEARCH_STEPS:
+        return _research_config(cfg, step, deadline_s, timeout_s)
     if step not in ("plan", "edit"):
         return cfg
     deadline = step_deadline_s() if deadline_s is None else deadline_s
@@ -504,6 +551,27 @@ def default_step_config(step: str = "plan", deadline_s: Optional[int] = None) ->
     if left < MIN_CARD_WAIT_S:
         raise gemini_host.HostError("DEADLINE_TOO_SHORT", f"a {deadline}s relay deadline leaves {left:.0f}s for the plan card")
     cfg.card_timeout_s = min(left, plan_max_wait_default())
+    return cfg
+
+
+def _research_config(cfg: steps.StepConfig, step: str, deadline_s: Optional[int],
+                     timeout_s: Optional[int]) -> steps.StepConfig:
+    timeout = DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s
+    default = timeout + (RELAY_PLAN_DEADLINE if step == "auto" else RELAY_RESEARCH_MARGIN)
+    deadline = step_deadline_s(default) if deadline_s is None else deadline_s
+    if step == "auto":
+        cfg.card_timeout_s = 0
+        cfg.card_timeout_s = min(max(RELAY_PLAN_DEADLINE - step_budget_s(cfg, "plan"), MIN_CARD_WAIT_S),
+                                 plan_max_wait_default())
+    cfg.max_wait_s = 0
+    left = deadline - research_budget_s(cfg, step)
+    if left > cfg.stall_s + RECOVERY_MARGIN_S:
+        left -= RECOVERY_MARGIN_S          # a recovery may start at stall_s: its overrun must fit too
+    elif left > cfg.stall_s:
+        left = cfg.stall_s                 # no room for a recovery: the hard cap ends the wait first
+    if left < MIN_RESEARCH_WAIT_S:
+        raise gemini_host.HostError("DEADLINE_TOO_SHORT", f"a {deadline}s relay deadline leaves {left:.0f}s for the research")
+    cfg.max_wait_s = left
     return cfg
 
 
@@ -609,6 +677,7 @@ class StepRun:
     cfg: steps.StepConfig
     job: JobFiles
     session: Any
+    host: Any = None
 
 
 def _hook_block(payload: dict) -> None:
@@ -647,7 +716,9 @@ def _select_mode(run: StepRun) -> str:
     raise AssertionError("unreachable")
 
 
-def step_plan(run: StepRun) -> None:
+def _new_plan(run: StepRun):
+    """The plan path of plan and auto: new chat, mode, Deep Research, prompt, send, `[CONVERSATION]`, the plan card
+    with its countdown cancelled, the driver state, the `--- [Research Plan] ---` block. -> (url, result)."""
     tree, locs, cfg = run.tree, run.locs, run.cfg
     doc = steps.ensure_fresh_chat(tree, locs, cfg)
     mode = _select_mode(run)
@@ -660,6 +731,11 @@ def step_plan(run: StepRun) -> None:
     run.job.save_state(step="plan", url=url, cancel=res["cancel"], cards=res["cards"], host_mode=run.session.mode,
                        browser_pid=run.session.browser_pid)
     _say("\n" + PLAN_BLOCK_START + "\n" + res["plan_text"] + "\n" + PLAN_BLOCK_END + "\n")
+    return url, res
+
+
+def step_plan(run: StepRun) -> None:
+    url, res = _new_plan(run)
     _hook_block(_plan_payload("on_plan_generated", url, res))
     if run.args.output:
         out = os.path.abspath(run.args.output)
@@ -685,14 +761,111 @@ def step_probe(run: StepRun) -> None:
                      "url": info["url"]}, ensure_ascii=False))
 
 
-# step name -> handler; None = not written yet (UIA_DRIVER_NOT_IMPLEMENTED, exit 3, nothing touched)
+# -- approve / collect / auto: one path after the start (spec 11-9/10/12, 21.1, 23) -----------------------------
+def _write_atomic(path: str, text: str) -> None:
+    out = os.path.abspath(path)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = "%s.%d.tmp" % (out, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.replace(tmp, out)
+
+
+def _switches(run: StepRun) -> Optional[list]:
+    """Allowed switch names on our browser's command line (gemini_host.Host.browser_switches); None if unreadable."""
+    try:
+        return run.host.browser_switches(run.session.browser_pid) if run.host is not None else None
+    except Exception:  # noqa: BLE001 - bookkeeping only, never fails the step
+        return None
+
+
+def _print_meta(run: StepRun, complete: bool, longest, recoveries, warnings: Optional[list] = None) -> None:
+    meta = {"host_mode": run.session.mode, "switches": _switches(run), "longest_no_change_s": longest,
+            "recoveries": list(recoveries or []),
+            # spec 23.2: the D1 fallback (no switches) is "research completion not verified"
+            "research_completion_verified": bool(complete) and run.session.mode != "D1"}
+    if warnings is not None:
+        meta["report_warnings"] = list(warnings)
+    print(META_PREFIX + json.dumps(privacy.scrub(meta), ensure_ascii=False), flush=True)
+
+
+def _progress(line: str) -> None:
+    """A wait progress line `[Ns] Progress: <text>` (steps scrubbed the text); the text is scrubbed again on its
+    own so the relay's PROGRESS_RE still matches the line."""
+    m = relay_step.PROGRESS_RE.search(line)
+    if m is None:
+        _say(line)
+        return
+    print("[%ss] Progress: %s" % (m.group(1), privacy.scrub(m.group(2))), flush=True)
+
+
+def _research_to_report(run: StepRun, url: str) -> None:
+    """Wait (never acts but for the one stall recovery), then extract and print the report of `url` only."""
+    tree, locs, cfg = run.tree, run.locs, run.cfg
+
+    def recover(u: str) -> bool:
+        return steps.recover_conversation(tree, locs, cfg, u)
+
+    try:
+        wait = steps.wait_research(tree, locs, cfg, url, _progress, recover)
+    except Exception as exc:
+        d = exc.details if isinstance(exc, steps.StepError) else {}
+        _print_meta(run, False, d.get("longest_no_change_s"), d.get("recoveries"))
+        raise
+    try:
+        rep = steps.extract_report(tree, locs, cfg, url)
+        if run.args.output:
+            _write_atomic(run.args.output, rep["markdown"] + "\n")
+    except Exception:
+        _print_meta(run, wait.complete, wait.longest_no_change_s, wait.recoveries)
+        raise
+    log(f"Deep Research report complete ({len(rep['markdown'])} chars, {rep['stats'].get('headings', 0)} headings, "
+        f"{rep['stats'].get('links', 0)} links)")
+    _print_meta(run, wait.complete, wait.longest_no_change_s, wait.recoveries, rep["warnings"])
+    print(format_report_provenance(privacy.scrub({"conversation_id": conversation_id_from_url(url), "url": url,
+                                                  "report_title": rep["title"]})), flush=True)
+    print(REPORT_START, flush=True)
+    print(rep["markdown"], flush=True)   # scrubbed by extract_report (the --output file holds the same text)
+    print(REPORT_END, flush=True)
+
+
+def _approve_and_report(run: StepRun, url: str, expect_cards: int) -> None:
+    res = steps.approve(run.tree, run.locs, run.cfg, url, expect_cards=expect_cards,
+                        before_invoke=lambda: _say(LINE_CONFIRM))
+    _say(f"{LINE_MONITOR} (signal: {res.signal}, {res.waited_s}s after the start)")
+    _research_to_report(run, url)
+
+
+def step_approve(run: StepRun) -> None:
+    url = run.args.resume_url
+    st = run.job.state()
+    if not st or st["url"] != url:   # only the plan this job reviewed (its plan/edit step's driver state)
+        raise steps.StepError("PLAN_CARD_STALE", {"reason": "no_reviewed_state"})
+    steps.bind_conversation(run.tree, url)   # nothing is acted on before the job's conversation is bound
+    _say(format_conversation_line(conversation_id_from_url(url), url))
+    _approve_and_report(run, url, st["cards"])
+
+
+def step_collect(run: StepRun) -> None:
+    url = run.args.resume_url
+    steps.bind_conversation(run.tree, url)
+    _say(format_conversation_line(conversation_id_from_url(url), url))
+    _research_to_report(run, url)
+
+
+def step_auto(run: StepRun) -> None:
+    url, res = _new_plan(run)   # no plan review hook: auto approves the plan it just made (spec 21.1)
+    _approve_and_report(run, url, res["cards"])
+
+
+# step name -> handler (a missing one is UIA_DRIVER_NOT_IMPLEMENTED, exit 3, nothing touched)
 STEP_HANDLERS = {
     "plan": step_plan,
     "edit": step_edit,
     "probe": step_probe,
-    "approve": None,
-    "collect": None,
-    "auto": None,
+    "approve": step_approve,
+    "collect": step_collect,
+    "auto": step_auto,
 }
 
 
@@ -749,8 +922,9 @@ def main(argv=None, driver_factory=None):
             log(f"Gemini host ready: mode={session.mode} reason={session.reason or '-'}")
             tree = _WatchedTree(parts.open_tree(session), args.step)
             run = StepRun(args, tree, parts.locs if parts.locs is not None else load_bundled_locators(),
-                          parts.step_config if parts.step_config is not None else default_step_config(args.step),
-                          job, session)
+                          parts.step_config if parts.step_config is not None
+                          else default_step_config(args.step, timeout_s=args.timeout),
+                          job, session, parts.host)
             handler(run)
             try:   # bookkeeping only: the step already acted and printed its result
                 parts.host.touch(job.job_id())

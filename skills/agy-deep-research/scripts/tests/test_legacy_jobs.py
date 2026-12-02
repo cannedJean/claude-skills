@@ -577,22 +577,20 @@ class DriverStubTestCase(unittest.TestCase):
         return subprocess.run([sys.executable, str(SCRIPTS_DIR / "run_deep_research.py"), *argv], capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
 
-    def test_unwritten_steps_refuse_until_the_uia_driver_has_them(self) -> None:
-        url = "https://gemini.google.com/app/abc"
-        for argv in (["--step", "approve", "--resume-url", url], ["--step", "collect", "--resume-url", url],
-                     ["--resume-url", url]):
-            with self.subTest(argv=argv):
-                cp = self.run_driver(*argv)
-                self.assertEqual(cp.returncode, 3, cp.stderr)
-                last = cp.stdout.strip().splitlines()[-1]
-                self.assertEqual(json.loads(last), {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"})
+    def test_auto_without_a_prompt_is_rejected_by_the_parser(self) -> None:
+        # the old `--resume-url` only form of auto (re-attach) is gone: auto is plan -> approve -> report
+        cp = self.run_driver("--resume-url", "https://gemini.google.com/app/abc")
+        self.assertEqual(cp.returncode, 2, cp.stderr)
+        self.assertIn("--prompt", cp.stderr)
 
     def test_uia_steps_refuse_the_real_host_inside_the_sandbox(self) -> None:
-        # plan / edit / probe run on the UI Automation backend; in the sandbox the real factory refuses before any
+        # every step runs on the UI Automation backend; in the sandbox the real factory refuses before any
         # lock file, desktop, process or COM object is touched
         url = "https://gemini.google.com/app/abc"
         for argv in (["--step", "probe", "--resume-url", url], ["--step", "plan", "--prompt", "topic"],
-                     ["--step", "edit", "--resume-url", url, "--edit-prompt", "Add a section."]):
+                     ["--step", "edit", "--resume-url", url, "--edit-prompt", "Add a section."],
+                     ["--step", "approve", "--resume-url", url], ["--step", "collect", "--resume-url", url],
+                     ["--step", "auto", "--prompt", "topic"]):
             with self.subTest(argv=argv):
                 cp = self.run_driver(*argv)
                 self.assertEqual(cp.returncode, 3, cp.stderr)

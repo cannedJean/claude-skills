@@ -548,6 +548,17 @@ class Host:
         }
         _write_json_atomic(self.cfg.state_path, rec)
 
+    def browser_switches(self, browser_pid: int) -> Optional[List[str]]:
+        """The allowed switch NAMES present on the running browser's command line (read only): `--user-data-dir`
+        (its value, a local path, is never returned) and the ALLOWED_FLAG_SWITCHES, in that order. Nothing else
+        on the command line is reported. None when that Gemini browser process cannot be inspected."""
+        p = self._procs().get(browser_pid)
+        if p is None:
+            return None
+        args = _split_args(p.cmdline or "")[1:]
+        out = ["--user-data-dir"] if any(a.lower().startswith("--user-data-dir=") for a in args) else []
+        return out + [f for f in ALLOWED_FLAG_SWITCHES if f in args]
+
     def touch(self, job_id: str) -> bool:
         """Record that `job_id` just ran a step on the current instance (False when there is no host.json)."""
         rec = self.load_state()

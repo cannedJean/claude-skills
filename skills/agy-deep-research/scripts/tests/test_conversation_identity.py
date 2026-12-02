@@ -67,8 +67,9 @@ class TestUiaDriverIdentity(DriverHarness):
     - binding: exact URL match, never a navigation; 'current', a URL variant or a URL without an id binds nothing;
     - a new chat is the document the prompt was typed into, bound when its URL becomes /app/<id>; another driver
       cannot move the instance meanwhile (host lock, test_driver_uia.LockTests);
-    - report identity: approve / collect are not written for UIA yet and print no provenance or report, so the
-      relay accepts no report (the relay-side identity gates below are unchanged)."""
+    - report identity: approve / collect print a provenance only for the bound job conversation, right before the
+      report block, after re-binding its exact URL (test_driver_research.py); the relay-side identity gates below
+      are unchanged."""
 
     def run_probe(self, url, tree):
         return self.run_main(["--step", "probe", "--resume-url", url], tree)
@@ -120,10 +121,17 @@ class TestUiaDriverIdentity(DriverHarness):
         self.assertNotIn(("act", "b_send", "invoke"), tree.actions)
 
     def test_steps_without_a_report_print_no_provenance(self):
-        for step in ("approve", "collect"):
+        # approve without this job's reviewed state refuses before anything; collect of a plan that never started
+        # ends at its research cap: neither prints a provenance or a report (test_driver_research covers the rest)
+        short = cfg(max_wait_s=60)
+        for step, code in (("approve", "PLAN_CARD_STALE"), ("collect", "RESEARCH_TIMEOUT")):
             with self.subTest(step=step):
-                rc, out, _ = self.run_main(["--step", step, "--resume-url", BOUND], self.two_cards())
-                self.assertEqual(rc, 3)
+                tree = self.two_cards()
+                rc, out, err = self.run_main(["--step", step, "--resume-url", BOUND],
+                                             factory=lambda args, t=tree: rdr.DriverParts(
+                                                 host=self.host, open_tree=lambda s: t, locs=locs(), step_config=short))
+                self.assertEqual((rc, self.stderr_record(err)["code"]), (2, code))
+                self.assertNotIn(("act", "plan1_start", "invoke"), tree.actions)
                 self.assertNotIn(rdr.PROVENANCE_PREFIX, out)
                 self.assertNotIn(rs.REPORT_START, out)
                 self.assertIsNone(rs.parse_provenance(out))

@@ -59,6 +59,14 @@ Rules (spec section 11, Task 8 rulings):
   retried up to backend_retries consecutive times, then re-raised; other errors propagate. Progress lines go to
   on_progress as "[Ns] Progress: <text>" (relay PROGRESS_RE), status and title scrubbed individually before joining.
   Wait errors carry longest_no_change_s, recoveries and last_status in their details.
+- recover_conversation (spec 11-12, 20-8/9, 21.3): the `recover` the driver passes to wait_research. Only when the
+  return link is visible in the bound document now: app menu `보기 -> 새로고침` -> exactly the fresh-chat URL ->
+  sidebar opened if closed -> the return link matched by URL value only (retried RETURN_LINK_WAIT_S) -> re-bind to
+  exactly the job URL (else CONVERSATION_MISMATCH) -> a running countdown cancelled at once -> sidebar closed again.
+  False (never a BackendError) when a step of it cannot be done.
+- extract_report (spec 11-10, 23.3): reads only. Re-binds the job URL exactly, re-checks the completion combination
+  in that snapshot, then report_md (find_report_root on the allow-list, to_markdown, report_stats, structural_check);
+  structural problems are returned as warnings, never raised.
 - Node ids must stay stable for the same UI element across snapshots (the UIA
   backend uses runtime ids); the cancel verification tracks the card by id.
 
@@ -105,6 +113,9 @@ Error codes (StepError.code; "started?" = may research have started):
     RECOVERY_UNAVAILABLE   wait: no progress for stall_s and no visible return link / no recover callable; nothing was
                            refreshed. started? YES (collect again later)
     RESEARCH_TIMEOUT       wait: the max_wait_s hard cap passed (independent of the stall timer). started? YES
+    REPORT_EMPTY           extract_report: the completion combination no longer holds (details.reason not_complete),
+                           no report panel / root (no_report_root) or nothing rendered (empty_markdown); nothing is
+                           printed or written. started? YES (collect again later)
     UNEXPECTED_SURFACE     approve/wait: privacy region_check failed or the allow-list is empty (unreadable surface);
                            nothing invoked or refreshed. started? approve: no when raised by the first read (before
                            the Invoke), possible when raised by a read after the Invoke (collect later, never approve
@@ -353,6 +364,11 @@ def extract_plan_text(card: Node, allowed) -> str:
 
 
 # -- binding -----------------------------------------------------------------
+def _conversation_docs(docs) -> List[Node]:
+    """The Gemini conversation documents (a fresh chat or /app/<id>) among `docs`; the top bar and others excluded."""
+    return [d for d in docs if d.value == FRESH_URL or CONVERSATION_RE.match(d.value or "")]
+
+
 def bind_conversation(tree, url: str) -> Node:
     """The single document whose URL equals `url` exactly.
 
@@ -950,9 +966,11 @@ class _BoundReader:
         self.last_s = 0.0
 
     def _read(self) -> LocatorContext:
-        docs = [d for d in self.tree.documents() if d.value == self.url]
+        all_docs = self.tree.documents()
+        docs = [d for d in all_docs if d.value == self.url]
         if len(docs) != 1:
-            raise StepError("CONVERSATION_MISMATCH", {"reason": "not_bound", "expected": self.url, "found": len(docs)})
+            raise StepError("CONVERSATION_MISMATCH", {"reason": "not_bound", "expected": self.url, "found": len(docs),
+                                                      "actual": [d.value for d in _conversation_docs(all_docs)]})
         doc = self.tree.snapshot(docs[0].id)
         if doc.value != self.url:
             raise StepError("CONVERSATION_MISMATCH", {"reason": "url_changed", "expected": self.url,
@@ -1032,16 +1050,21 @@ def approve(tree, locs: dict, cfg: StepConfig, url: str, expect_cards: Optional[
             raise StepError("RESEARCH_NOT_STARTED", {"waited_s": round(cfg.approve_verify_s, 1)})
 
 
-def _return_link_visible(ctx: LocatorContext, url: str) -> bool:
-    """An enabled Hyperlink inside a navigation landmark (the sidebar), not offscreen (nor any ancestor),
-    whose URL equals the job URL exactly. Matched by URL value only; its name is never read."""
-    for n, anc in ctx.doc.walk():
+def _return_links(doc: Node, url: str) -> List[Node]:
+    """Enabled Hyperlinks inside a navigation landmark (the sidebar), not offscreen (nor any ancestor), whose URL
+    equals the job URL exactly. Matched by URL value only; their names are never read."""
+    out = []
+    for n, anc in doc.walk():
         if n.ct != "Hyperlink" or not n.enabled or n.offscreen or any(a.offscreen for a in anc):
             continue
         target = n.value or str((n.aria or {}).get("href") or "")
         if target == url and any((a.role or "").strip().lower() == "navigation" for a in anc):
-            return True
-    return False
+            out.append(n)
+    return out
+
+
+def _return_link_visible(ctx: LocatorContext, url: str) -> bool:
+    return bool(_return_links(ctx.doc, url))
 
 
 def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
@@ -1107,3 +1130,153 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
         if rem <= 0:
             raise StepError("RESEARCH_TIMEOUT", info(max_wait_s=round(cfg.max_wait_s, 1)))
         cfg.sleep(min(reader.interval(), rem))
+
+
+# -- recovery (spec 11-12, 20-9, 21.3) and extraction (spec 11-10, 23.3) --------
+RETURN_LINK_WAIT_S = 15.0   # the sidebar's recent list loads lazily after a reload (spec 20-9)
+
+
+def _wait_for(cfg: StepConfig, timeout_s: float, fn):
+    """fn() until it is truthy (its value), or None after timeout_s. Interval = max(poll_min_s, 2 x the last read)."""
+    deadline = cfg.clock() + timeout_s
+    while True:
+        t0 = cfg.clock()
+        r = fn()
+        if r:
+            return r
+        now = cfg.clock()
+        if now >= deadline:
+            return None
+        cfg.sleep(max(cfg.poll_min_s, 2.0 * (now - t0)))
+
+
+def _conversation_snapshot(tree) -> Optional[Node]:
+    """A snapshot of THE conversation document (fresh chat or /app/<id>); None while there is not exactly one.
+    WARNING: the whole document (sidebar included): never serialize or log it."""
+    docs = _conversation_docs(tree.documents())
+    if len(docs) != 1:
+        return None
+    return tree.snapshot(docs[0].id)
+
+
+def _menu_ctx(tree, locs: dict) -> LocatorContext:
+    # the app menu locators use the top_bar / popup scopes only: no conversation document is read through it
+    return LocatorContext(tree, Node(id="-", ct="Document"), locs, set())
+
+
+def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
+    """Spec 11-12: app menu `보기 -> 새로고침`, the document becomes exactly the fresh-chat URL, the sidebar is
+    opened if closed, the return link (an enabled, on-screen Hyperlink inside a navigation landmark whose URL VALUE
+    equals `url` exactly; names never read) is retried for RETURN_LINK_WAIT_S and invoked, the document must re-bind
+    to exactly `url`, a running plan countdown seen right after the re-entry is cancelled at once (spec 20-8), and
+    the sidebar is closed again if this opened it.
+
+    Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3). Returns False
+    when a step of the sequence cannot be done (menu or link missing, a backend error, the reload never shows the
+    fresh chat, a countdown that cannot be cancelled); raises CONVERSATION_MISMATCH when the re-entry lands on any
+    other URL or never re-binds. The only caller is wait_research (at most once, after stall_s)."""
+    try:
+        return _recover(tree, locs, cfg, url)
+    except StepError as exc:
+        if exc.code == "CONVERSATION_MISMATCH":
+            raise
+        return False
+    except (LocatorMiss,) + BackendError:
+        return False
+
+
+def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
+    doc = bind_conversation(tree, url)
+    now = tree.snapshot(doc.id)
+    if now.value != url or not _return_links(now, url):
+        return False   # never reload without a way back
+    _act(tree, resolve("app_menu", _menu_ctx(tree, locs))[0], ("invoke", "expand"), "app_menu")
+    view = _wait_for(cfg, cfg.ui_timeout_s, lambda: _try(_menu_ctx(tree, locs), "app_menu_view"))
+    if not view:
+        return False
+    _act(tree, view[0], ("expand", "invoke", "default_action"), "app_menu_view")
+    reload_ = _wait_for(cfg, cfg.ui_timeout_s, lambda: _try(_menu_ctx(tree, locs), "app_menu_reload"))
+    if not reload_:
+        return False
+    _act(tree, reload_[0], ("invoke", "default_action"), "app_menu_reload")
+
+    def fresh():
+        snap = _conversation_snapshot(tree)
+        return snap if snap is not None and snap.value == FRESH_URL else None
+
+    page = _wait_for(cfg, cfg.bind_timeout_s, fresh)
+    if page is None:
+        return False
+    opened = False
+    side = _try(LocatorContext(tree, page, locs, privacy.allowed_ids(page)), "sidebar_open")
+    if side:
+        _act(tree, side[0], ("invoke", "expand"), "sidebar_open")
+        opened = True
+
+    def link():
+        snap = fresh()
+        found = _return_links(snap, url) if snap is not None else []
+        return found[0] if found else None
+
+    target = _wait_for(cfg, RETURN_LINK_WAIT_S, link)
+    if target is None:
+        if opened:
+            _close_sidebar(tree, locs)
+        return False
+    _act(tree, target, ("invoke",), "return_link")
+
+    def rebound():
+        snap = _conversation_snapshot(tree)
+        if snap is None or snap.value == FRESH_URL:
+            return None
+        if snap.value != url:
+            raise StepError("CONVERSATION_MISMATCH", {"reason": "reentry", "expected": url, "actual": snap.value})
+        return snap
+
+    back = _wait_for(cfg, cfg.bind_timeout_s, rebound)
+    if back is None:
+        raise StepError("CONVERSATION_MISMATCH", {"reason": "not_rebound", "expected": url, "actual": FRESH_URL})
+    bctx = LocatorContext(tree, back, locs, privacy.allowed_ids(back))
+    running = [t for t in _turns(bctx) if _find_in(t, bctx, "plan_cancel_countdown")]
+    if running:   # the newest countdown only: an older card's button is never the one running
+        buttons = _find_in(running[-1], bctx, "plan_cancel_countdown")
+        if not _try_act(tree, buttons[0], ("invoke",), "plan_cancel_countdown"):
+            return False
+    if opened:
+        _close_sidebar(tree, locs, url)
+    return True
+
+
+def _close_sidebar(tree, locs: dict, url: Optional[str] = None) -> None:
+    """Best effort: put the sidebar back the way the recovery found it (closed)."""
+    snap = _conversation_snapshot(tree)
+    if snap is None or (url is not None and snap.value != url):
+        return
+    close = _try(LocatorContext(tree, snap, locs, privacy.allowed_ids(snap)), "sidebar_close")
+    if close:
+        _try_act(tree, close[0], ("invoke", "collapse"), "sidebar_close")
+
+
+def extract_report(tree, locs: dict, cfg: StepConfig, url: str) -> dict:
+    """Read-only, right before the report is printed: re-bind the single document whose URL equals `url` exactly
+    (else CONVERSATION_MISMATCH with expected/actual), privacy allow-list (else UNEXPECTED_SURFACE), the completion
+    combination must still hold in THIS snapshot (stop_response gone, the done phrase in the last turn after the
+    newest plan-control turn, a report control in the report panel; else REPORT_EMPTY reason not_complete, so a
+    panel left from an earlier research never counts), then report_md on the allowed region.
+    -> {"markdown" (scrubbed), "title" (the H1, scrubbed), "stats", "warnings" (structural_check problems)}.
+    REPORT_EMPTY reasons: not_complete | no_report_root | empty_markdown."""
+    ctx = _BoundReader(tree, locs, cfg, url, poll_s=cfg.poll_min_s).snap()
+    resolve("prompt_input", ctx)   # positive anchor for the stop_response absence
+    if not _signals(ctx).complete:
+        raise StepError("REPORT_EMPTY", {"reason": "not_complete"})
+    ents = [locs["locators"][k] for k in locators.REPORT_CONTROLS if k in locs["locators"]]
+    root = report_md.find_report_root(ctx.doc, ctx.allowed, ents)
+    if root is None:
+        raise StepError("REPORT_EMPTY", {"reason": "no_report_root"})
+    md = privacy.scrub(report_md.to_markdown(root, ctx.allowed)).strip()
+    if not md:
+        raise StepError("REPORT_EMPTY", {"reason": "empty_markdown"})
+    stats = report_md.report_stats(md)
+    title = next((ln[2:].strip() for ln in md.split("\n") if ln.startswith("# ")), "")
+    return {"markdown": md, "title": privacy.scrub(title), "stats": stats,
+            "warnings": report_md.structural_check(md, stats)}

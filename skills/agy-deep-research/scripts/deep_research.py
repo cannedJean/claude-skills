@@ -115,6 +115,11 @@ _CONVERSATION_PATH_RE = re.compile(r"(?:^|/)app/([A-Za-z0-9_-]+)(?:/|$)", re.IGN
 _GEMINI_HOSTS = ("gemini.google.com",)
 PLAN_STATES = ("plan_ready", "plan_revised")
 IDENTITY_CODES = ("CONVERSATION_MISMATCH", "REPORT_PROVENANCE_MISSING")
+# the driver's research meta the relay copies into result.json (approve / collect / auto, success and error alike);
+# passed through to the command output and <out>.meta.json, and to job.json under "research_meta" (job.json's own
+# top-level host_mode is the job's pin, which run_deep_research.JobFiles reads) (spec 23.2: D1 is "completion not
+# verified")
+RESEARCH_META_FIELDS = ("host_mode", "switches", "longest_no_change_s", "recoveries", "research_completion_verified")
 MISMATCH_HINT = (
     "nothing was saved to the job or to --out. The research keeps running in this job's own conversation: "
     "run `collect` again when no other job is driving the Gemini app (one job drives the app at a time)."
@@ -125,6 +130,18 @@ PROVENANCE_HINT = (
 )
 APPROVE_AGAIN_HINT = (
     "nothing was clicked: the plan still awaits approval. Approve again when no other job is driving the Gemini app."
+)
+# driver codes of approve / collect / auto after which the research may still run (or have finished) in the job's
+# own conversation: the caller collects later and never approves again (steps.py error table, "started?")
+RESEARCH_LATER_CODES = ("RESEARCH_NOT_STARTED", "RESEARCH_STALLED", "RECOVERY_UNAVAILABLE", "RESEARCH_TIMEOUT",
+                        "REPORT_EMPTY", "ALREADY_STARTED")
+RESEARCH_LATER_HINT = (
+    "the research may still be running, or already finished, in this job's own conversation: run `collect` later "
+    "(never approve again). A stall or a missing return link refreshed nothing more than the one recovery allowed."
+)
+PLAN_CARD_STALE_HINT = (
+    "nothing was clicked: the plan card on screen is not the one this job reviewed (or no reviewed plan state was "
+    "recorded for this conversation). Read the current plan again (edit) or start a new job; never approve blind."
 )
 PLAN_STEP_HINT = (
     "another job or the user moved the shared Gemini page during this step; nothing from it was used. Repeat the step "
@@ -234,6 +251,11 @@ def adopt_pinned_conversation(job_dir: Path, job: dict, res: dict | None = None)
     return True
 
 
+def research_meta(res: dict | None) -> dict:
+    """The driver's research meta fields present on a relay result (RESEARCH_META_FIELDS)."""
+    return {k: res[k] for k in RESEARCH_META_FIELDS if isinstance(res, dict) and k in res}
+
+
 def report_conversation_problem(job_dir: Path, job: dict, res: dict) -> tuple[str, str] | None:
     """None when a completed relay result names this job's conversation as the report's source, else (code, message).
     A job without a url yet (auto) compares with the conversation its own run bound, and never takes another job's."""
@@ -290,6 +312,10 @@ def failure_hint(res: dict, code: str) -> str | None:
         return PROVENANCE_HINT
     if code == "REPORT_FILE_MISSING":
         return "nothing was saved; the result was set aside, so the next `collect` fetches the report again"
+    if code in RESEARCH_LATER_CODES:
+        return RESEARCH_LATER_HINT
+    if code == "PLAN_CARD_STALE":
+        return PLAN_CARD_STALE_HINT
     if code != "CONVERSATION_MISMATCH":
         return None
     if approve_clicked_nothing(res):
@@ -322,6 +348,8 @@ def fail_job(job_dir: Path, job: dict, res: dict, code: str, msg: str, exit_code
     if not completed:   # a completed job keeps its accepted report's record; the refusal is in job["rejections"]
         job["error_code"] = code
         job["error_message"] = msg
+        if research_meta(res):
+            job["research_meta"] = research_meta(res)
         if highlights is not None:
             job["progress_highlights"] = highlights
     save_job(job_dir, job)
@@ -2536,6 +2564,7 @@ def write_output_meta(
     report_title: str = "",
     report_warnings: list[str] | None = None,
     fg: dict | None = None,
+    research: dict | None = None,
 ) -> Path:
     meta_path = Path(str(out_path) + ".meta.json")
     meta = {
@@ -2564,6 +2593,7 @@ def write_output_meta(
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     }
+    meta.update(research or {})
     if fg is not None:
         _attach_fg(meta, fg, job)
     write_json_atomic(meta_path, meta)
@@ -2629,6 +2659,12 @@ def finalize_completed_report(
     if res.get("plan") and not job.get("latest_plan"):
         job["latest_plan"] = res["plan"]
     report_warnings = compute_report_warnings(markdown, int(sources_count), job, job_dir)
+    # the driver's structural check of the report it extracted (report_md.structural_check): flagged, never refused
+    report_warnings += [w for w in (res.get("report_warnings") or [])
+                        if isinstance(w, str) and w and w not in report_warnings]
+    research = research_meta(res)
+    if research.get("research_completion_verified") is False:
+        log("WARNING: research completion not verified on this host mode (spec 23.2: D1); check the report")
     for w in report_warnings:
         log(f"WARNING: report accepted with {w}; check it before reporting (SKILL.md step 7)")
 
@@ -2647,6 +2683,7 @@ def finalize_completed_report(
         report_title=report_title,
         report_warnings=report_warnings,
         fg=fg,
+        research=research,
     )
 
     job.update({
@@ -2667,6 +2704,10 @@ def finalize_completed_report(
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     })
+    if research:
+        job["research_meta"] = research
+    else:   # an earlier failed run's research meta never describes this report
+        job.pop("research_meta", None)
     _attach_fg(job, fg)
     for stale in ("error_code", "error_message", "rejected_files"):   # earlier refusals stay in job["rejections"]
         job.pop(stale, None)
@@ -2691,6 +2732,7 @@ def finalize_completed_report(
         "agy_effort": job.get("agy_effort", DEFAULT_AGY_EFFORT),
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
+        **research,
     }
     _attach_fg(summary, fg, job)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
