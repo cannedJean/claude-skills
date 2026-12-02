@@ -12,7 +12,10 @@ Rules (spec section 11, Task 8 rulings):
 - Plan cards are the outermost `plan_card`-prefixed turns holding a `plan_start`
   button. The newest card is the last one in document order; it is accepted
   only when its start button is enabled and the card count grew past
-  `prev_cards` by exactly one. Its countdown is cancelled the moment it is seen
+  `prev_cards` by exactly one (`prev_cards` is only this internal start-holding baseline). The count reported
+  everywhere else (plan/edit result `cards`, probe `plan_cards`, approve `expect_cards` and ApproveResult.cards) is
+  the number of PLAN-CONTROL turns: outermost plan-card turns holding any plan control (plan_start, plan_edit,
+  plan_cancel_countdown, plan_retry_without_dr), also one without a start (`_control_turns`). Its countdown is cancelled the moment it is seen
   (`취소`), then verified for `cancel_verify_s`: start still enabled, no
   `stop_response`, and at the end no `취소` left in the card. If that fails (or
   there is no usable `취소`), `plan_edit` is the second stop: Gemini's canned
@@ -62,7 +65,8 @@ Rules (spec section 11, Task 8 rulings):
 Error codes (StepError.code; "started?" = may research have started):
     CONVERSATION_MISMATCH  no/several documents with the expected URL, URL changed or document gone mid-step,
                            send on a non-fresh chat, unexpected URL after send. started? no (nothing sent or the
-                           step stops before acting on the other document)
+                           step stops before acting on the other document; approve: no before its Invoke, possible
+                           after it (the re-bind of a read after the Invoke) - collect later, never approve again)
     INPUT_NOT_EMPTY        send button present before typing (input holds text). started? no
     PROMPT_READBACK_MISMATCH  typed value hash differs or send never appeared; input cleared, not sent. started? no
     SEND_NOT_AVAILABLE     no send button to invoke. started? no
@@ -72,12 +76,15 @@ Error codes (StepError.code; "started?" = may research have started):
     DEEP_RESEARCH_TOGGLE_NOT_FOUND  tools menu items or the Deep Research button did not appear. started? no
     UI_ACTION_FAILED       the node supports none of the patterns tried or the backend failed (details.error =
                            exception type name). started? no for menus/prompt; stops never raise it (they fall
-                           through to the next stop)
+                           through to the next stop); approve (the plan_start Invoke itself): possible (a backend
+                           error cannot prove the click did not land) - collect later, never approve again
     UI_TIMEOUT             a local UI reaction did not happen (details.waiting_for); in edit_plan stop_response is
                            invoked first if present. started? no (the plan card is not touched by these waits)
     NO_PLAN_CARD           edit_plan/approve found no plan card. started? no
     SAFETY_BLOCKED         the newest response holds a safety phrase. started? no
-    GEMINI_ERROR_RESPONSE  the newest response holds an error phrase (never retried). started? no
+    GEMINI_ERROR_RESPONSE  the newest response holds an error phrase (never retried). started? no (plan/edit);
+                           approve (read after the Invoke): possible - the Invoke was delivered and Gemini answered
+                           with an error turn; collect later, never approve again
     PLAN_TIMEOUT           no new card within card_timeout_s; stop_response invoked first if present. started?
                            possible (a card may have been missed) - check details.stop_invoked
     PLAN_CARD_COUNT_MISMATCH  more than one new card; every new card's cancel was invoked and no progress was
@@ -89,7 +96,8 @@ Error codes (StepError.code; "started?" = may research have started):
     ALREADY_STARTED        approve: research already runs or ran in the bound conversation (details.signal or
                            details.reason); nothing invoked. started? YES (before this call)
     PLAN_CARD_STALE        approve: the newest plan-control turn has no enabled plan_start, has a running countdown,
-                           or the plan-control turn count differs from expect_cards; nothing invoked. started? no
+                           or the plan-control turn count differs from expect_cards (raised before the Invoke);
+                           nothing invoked. started? no
     RESEARCH_NOT_STARTED   approve: plan_start invoked once, no progress signal within approve_verify_s. started?
                            possible (the hidden window may lag) - collect later, never approve again
     RESEARCH_STALLED       wait: no progress for stall_s after the one recovery, or the recovery failed. started? YES
@@ -98,7 +106,13 @@ Error codes (StepError.code; "started?" = may research have started):
                            refreshed. started? YES (collect again later)
     RESEARCH_TIMEOUT       wait: the max_wait_s hard cap passed (independent of the stall timer). started? YES
     UNEXPECTED_SURFACE     approve/wait: privacy region_check failed or the allow-list is empty (unreadable surface);
-                           nothing invoked or refreshed. started? no (approve) / YES (wait)
+                           nothing invoked or refreshed. started? approve: no when raised by the first read (before
+                           the Invoke), possible when raised by a read after the Invoke (collect later, never approve
+                           again); wait: YES
+approve, after its single Invoke, can raise only: CONVERSATION_MISMATCH and UNEXPECTED_SURFACE (from the re-bound
+reads), a BackendError re-raised once cfg.backend_retries consecutive read failures are used up (also one raised by
+the report_panel scope lookup inside a read, which is not retried), GEMINI_ERROR_RESPONSE and RESEARCH_NOT_STARTED:
+research may have started in every one of them, so the caller collects later and never approves again.
 LocatorMiss (UI_LOCATOR_MISS payload) is raised for label drift; during the plan wait it may carry stop_invoked.
 """
 import hashlib
@@ -301,6 +315,12 @@ def _cards(ctx: LocatorContext) -> List[Tuple[Node, Node]]:
         if starts:
             out.append((turn, starts[0]))
     return out
+
+
+def _control_turns(ctx: LocatorContext) -> List[Node]:
+    """Plan-control turns: the outermost plan-card turns holding any PLAN_CONTROLS locator (a card also when it has
+    no start). The one count reported by plan/edit (`cards`), probe (`plan_cards`) and checked by approve."""
+    return [t for t in _turns(ctx) if any(_find_in(t, ctx, k) for k in locators.PLAN_CONTROLS)]
 
 
 def _turn_by_id(ctx: LocatorContext, turn_id: str) -> Optional[Node]:
@@ -767,7 +787,7 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int) -> dict:
     if not ok:
         raise StepError("COUNTDOWN_NOT_CANCELLED", {"cancel": method or "none", "act_errors": errors})
     card = _turn_by_id(last, turn.id)
-    result = privacy.scrub({"cancel": method, "cards": prev_cards + 1})
+    result = privacy.scrub({"cancel": method, "cards": len(_control_turns(last))})
     result["plan_text"] = extract_plan_text(card, last.allowed)  # scrubbed line by line
     return result
 
@@ -784,12 +804,12 @@ def wait_plan_and_cancel(tree, locs: dict, cfg: StepConfig, url: str, prev_cards
 
 def probe_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> dict:
     """Read-only look at the bound conversation (never acts): {"start_enabled": any plan card has an enabled
-    `plan_start` (fail closed: an older card still startable counts), "plan_cards": number of plan cards,
-    "url": the document's URL}."""
+    `plan_start` (fail closed: an older card still startable counts), "plan_cards": number of plan-control turns
+    (turns holding any plan control, also a startless one; the same count as plan/edit `cards`), "url": the document's URL}."""
     doc = bind_conversation(tree, url)
     ctx = _Poll(tree, locs, cfg, doc.id, url).snap()
     cards = _cards(ctx)
-    return {"start_enabled": any(start.enabled for _turn, start in cards), "plan_cards": len(cards),
+    return {"start_enabled": any(start.enabled for _turn, start in cards), "plan_cards": len(_control_turns(ctx)),
             "url": privacy.scrub(ctx.doc.value)}
 
 
@@ -832,7 +852,8 @@ def edit_plan(tree, locs: dict, cfg: StepConfig, url: str, feedback: str,
 class ApproveResult:
     started: bool
     signal: str          # stop_response | research_status | report_done
-    cards: int           # plan-control turns in the conversation (the invoked one is the newest)
+    cards: int           # plan-control turns (outermost plan-card turns holding any plan control, also a startless
+                         # one) in the conversation; the invoked one is the newest. Same count as plan/edit `cards`
     waited_s: float      # from the Invoke to the progress signal
     last_status: str = ""
 
@@ -883,8 +904,9 @@ def _signals(ctx: LocatorContext) -> _Signals:
     # boundary: the newest turn holding any plan control (a card, also one without a start); plan-control turns
     # themselves never contribute (their plan headings are not thought titles)
     turns = _turns(ctx)
-    plan_turns = {t.id for t in turns if any(_find_in(t, ctx, k) for k in locators.PLAN_CONTROLS)}
-    card = next((t for t in reversed(turns) if t.id in plan_turns), None)
+    control_turns = _control_turns(ctx)
+    plan_turns = {t.id for t in control_turns}
+    card = control_turns[-1] if control_turns else None
     panel_nodes = [n for root in locators._scope_roots("report_panel", ctx, None) for n, _ in root.walk()]
     panel = {n.id for n in panel_nodes}
     statuses, titles = [], []
@@ -977,7 +999,7 @@ def approve(tree, locs: dict, cfg: StepConfig, url: str, expect_cards: Optional[
     if sigs.started:
         raise StepError("ALREADY_STARTED", {"signal": sigs.started, "last_status": sigs.text})
     turns = _turns(ctx)
-    controls = [t for t in turns if any(_find_in(t, ctx, k) for k in locators.PLAN_CONTROLS)]
+    controls = _control_turns(ctx)
     if not controls:
         raise StepError("NO_PLAN_CARD", {})
     if turns[-1].id != controls[-1].id:

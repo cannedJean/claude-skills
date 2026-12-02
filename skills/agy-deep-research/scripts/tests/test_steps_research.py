@@ -385,6 +385,26 @@ class ApproveTests(unittest.TestCase):
         self.assertEqual((cm.exception.details["expected"], cm.exception.details["found"]), (1, 2))
         self.assertEqual(acts(tree), [])
 
+    def test_older_card_that_lost_its_start_keeps_counting_and_refuses(self):
+        # reviewed: one start-holding card (the older one, count 1); now it lost its start (keeps plan_edit)
+        # while a newer startable card appeared: the plan-control turn count changed 1 -> 2
+        spec = self._two_cards(newest_enabled=True)
+        remove(spec, "plan1_start", ["card"])
+        self.assertTrue(any(d["id"] == "plan1_edit" for d in walk(node(spec, "card", "turn_c1"))))
+        clock = Clock()
+        tree = TimelineTree(spec, clock)
+        with self.assertRaises(steps.StepError) as cm:
+            steps.approve(tree, locs(), cfg(clock), BOUND, expect_cards=1)
+        self.assertEqual((cm.exception.code, cm.exception.details["reason"]), ("PLAN_CARD_STALE", "card_count"))
+        self.assertEqual(acts(tree), [])
+
+    def test_probe_counts_startless_plan_control_turns(self):
+        spec = self._two_cards(newest_enabled=True)
+        remove(spec, "plan1_start", ["card"])
+        tree = TimelineTree(spec, Clock())
+        info = steps.probe_conversation(tree, locs(), cfg(Clock()), BOUND)
+        self.assertEqual((info["plan_cards"], info["start_enabled"]), (2, True))
+
     def test_approve_refuses_card_with_running_countdown(self):
         for expect in (None, 1):
             with self.subTest(expect_cards=expect):

@@ -5,11 +5,12 @@ Runs one step on the Gemini desktop app through Windows UI Automation on the too
 
   plan    new chat -> model / thinking level -> Deep Research -> prompt -> send; prints `[CONVERSATION] {...}` once
           the chat's URL binds, then cancels the plan card's countdown and prints the
-          `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count"}.
+          `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count" (plan-control turns)}.
   edit    on --resume-url: `연구 계획 수정` -> feedback -> send -> the revised card (countdown cancelled) -> the same block
           (event on_plan_revised). The previous step's cancel result comes from <job>/relay/driver_state.json.
   probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "url": str} (an active start
-          button on any plan card, the plan-card count, the bound conversation's URL).
+          button on any plan card, the number of plan-control turns, i.e. turns holding any plan control, a startless
+          one included - the same count as `plan_count` above -, the bound conversation's URL).
   approve, collect, auto: not written yet; print {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"} and exit 3
           without touching the app.
 

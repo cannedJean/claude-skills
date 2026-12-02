@@ -31,7 +31,7 @@ request.json fields
 `collect` never starts a research: before running the driver it probes the page (read-only: the driver's
 `--step probe`, which prints {"start_enabled": bool, "plan_cards": int, "url": str}) and refuses with COLLECT_WOULD_START when the plan
 card still has an active start button. approve's PLAN_CHANGED gate compares `plan_cards` with the request's
-`expected_plan_count`. `probe` only runs that read-only probe and writes it to result.json.
+`expected_plan_count` (both count plan-control turns: turns holding any plan control, a startless one included). `probe` only runs that read-only probe and writes it to result.json.
   allow_missing_confirm   approve: keep going when the plan card has no active start button (collect: always)
 
 Conversation identity: the Gemini app has one page that every driver shares. approve/collect refuse with

@@ -627,6 +627,44 @@ class PlanFlowTests(unittest.TestCase):
         self.assertNotIn(SECRET_TITLE, blob)
         self.assertNotIn("example.invalid", blob)
 
+    def _startless_older_turn(self):
+        """Two-turn conversation whose older plan turn lost its start button entirely (keeps plan_edit) while a
+        newer startable card with a running countdown is on screen (state edit_card)."""
+        spec = load("plan_flow_edit_two_cards.json")
+        spec["state"] = "edit_card"
+        for d in nodes(spec):
+            if "children" in d:
+                d["children"] = [c for c in d["children"] if c["id"] != "plan1_start"]
+        spec["transitions"].append({"from": "edit_cancelled", "on": ["act", "plan2_start", "invoke"],
+                                    "to": "edit_researching"})
+        return spec
+
+    def test_plan_result_and_probe_count_plan_control_turns_and_approve_accepts_it(self):
+        tree = AutoTree(self._startless_older_turn())
+        lc = locs()
+        res = steps.wait_plan_and_cancel(tree, lc, cfg(), BOUND, 0)
+        self.assertEqual(res["cancel"], "cancel_button")
+        self.assertEqual(res["cards"], 2)   # two plan-control turns, one of them startless
+        info = steps.probe_conversation(tree, lc, cfg(), BOUND)
+        self.assertEqual(info["plan_cards"], res["cards"])
+        self.assertTrue(info["start_enabled"])
+        out = steps.approve(tree, lc, cfg(), BOUND, expect_cards=res["cards"])
+        self.assertTrue(out.started)
+        self.assertEqual(out.cards, 2)
+        self.assertEqual(acts(tree)[-1], ("act", "plan2_start", "invoke"))
+
+    def test_changed_plan_control_count_is_still_stale(self):
+        tree = AutoTree(self._startless_older_turn())
+        lc = locs()
+        res = steps.wait_plan_and_cancel(tree, lc, cfg(), BOUND, 0)
+        for expect in (res["cards"] - 1, res["cards"] + 1):
+            with self.subTest(expect=expect):
+                with self.assertRaises(steps.StepError) as cm:
+                    steps.approve(tree, lc, cfg(), BOUND, expect_cards=expect)
+                self.assertEqual(cm.exception.code, "PLAN_CARD_STALE")
+                self.assertEqual(cm.exception.details["reason"], "card_count")
+        self.assertNotIn(("act", "plan2_start", "invoke"), acts(tree))
+
 
 class UnitTests(unittest.TestCase):
     def test_every_error_code_is_documented(self):
