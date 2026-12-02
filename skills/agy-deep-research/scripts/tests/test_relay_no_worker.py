@@ -124,6 +124,51 @@ class RelayNoWorkerTest(unittest.TestCase):
                 self.assertNotEqual(job["status"], "running")
                 self.assertIsNone(job.get("worker_pid"))
 
+    def run_dr_with_log(self, argv, step, stale=False):
+        """agy fails (rc 3) after the relay created its worker log but before started.json; `stale` plants a log
+        from an earlier run that the step must clear before agy runs."""
+        log_file = self.relay / f"{step}_worker.log"
+        seen = {}
+        if stale:
+            log_file.write_text("old", encoding="utf-8")
+
+        def fake_agy(*_a, **_kw):
+            seen["log_before_agy"] = log_file.exists()
+            log_file.write_text("worker spawned", encoding="utf-8")
+            return 3, {}, None
+        popen, procs = self.popen(False)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),                 mock.patch.object(dr, "invoke_agy_relay", side_effect=fake_agy),                 mock.patch.object(dr, "stream_progress_and_finalize",
+                                  side_effect=AssertionError("no worker pid: nothing to stream")):
+            try:
+                rc = dr.main(argv, platform="win32", sandbox=False, fg_popen=popen)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return rc, json.loads(out.getvalue()), procs, seen
+
+    def test_r6_worker_log_without_started_json_may_run_a_worker(self):
+        cases = (
+            ("approve", ["approve", "--job", "j1", "--reason", REASON, "--timeout", "1"]),
+            ("approve", ["approve", "--job", "j1", "--reason", REASON, "--no-wait"]),
+            ("auto", AUTO + ["--timeout", "1"]),
+            ("auto", AUTO + ["--no-wait"]),
+        )
+        for step, argv in cases:
+            for stale in (False, True):
+                with self.subTest(argv=argv[-1], stale=stale):
+                    self.write_plan_ready()
+                    rc, res, procs, seen = self.run_dr_with_log(argv, step, stale=stale)
+                    self.assertFalse(seen["log_before_agy"], "stale worker log not cleared before agy")
+                    self.assertEqual((rc, res.get("code")), (2, "JOB_WORKER_RUNNING"), res)
+                    self.assertIsNone(res.get("worker_pid"))
+                    self.assertEqual(len(procs), 1)
+                    self.assertEqual(getattr(procs[0], "waited", 0), 0, "tracer must keep running")
+                    job = self.job()
+                    self.assertEqual(job["status"], "running")
+                    self.assertIsNone(job.get("worker_pid"))
+                    self.assertFalse(job["fg_tracer"].get("settled"))
+                    self.assertNotEqual(job.get("error_code"), "RELAY_NO_WORKER")
+
     def test_hint_is_listed(self):
         self.assertEqual(dr.failure_hint({}, "RELAY_NO_WORKER"), getattr(dr, "RELAY_NO_WORKER_HINT", None))
         self.assertTrue(dr.failure_hint({}, "RELAY_NO_WORKER"))

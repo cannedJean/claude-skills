@@ -2370,7 +2370,8 @@ def _refuse_if_worker_running(job_dir: Path, job: dict | None, rec: dict) -> Non
             "(relay/started.json is missing or malformed and job.json records none)", 2, code="JOB_WORKER_RUNNING",
             job_id=job_id, worker_pid=None,
             hint="nothing was changed. Its tracer is left running until the worker writes this step's result or its "
-                 "own time limit ends; once no relay worker of this job runs, start a new job (a new job id)")
+                 "own time limit ends; once no relay worker of this job runs, start a new job (a new job id); it can fetch "
+                 "the research of this conversation with `collect --url <its conversation URL>`")
 
 
 def _refuse_if_fg_violated(job_dir: Path, job: dict) -> None:
@@ -3047,6 +3048,29 @@ def cmd_edit(a) -> int:
     return 0
 
 
+def _worker_spawn_evidence(relay_dir: Path, step: str) -> Path:
+    """relay_step.spawn_detached creates relay/<step>_worker.log (opened or redirected to) before the worker starts,
+    and main writes started.json only after the spawn returns: the log is the first trace of a spawned worker."""
+    return relay_dir / f"{step}_worker.log"
+
+
+def _worker_may_run_without_record(job_dir: Path, job: dict, step: str, seq: int, rc: int) -> None:
+    """R6 window (fail closed): agy returned and neither started.json nor result.json exists, yet the relay left its
+    worker log, so a worker may have been spawned and run unmeasured. The tracer is left running, the job is recorded
+    running with no pid, and the step refuses with JOB_WORKER_RUNNING (nothing stopped)."""
+    job["status"] = "running"
+    for stale in ("error_code", "error_message"):
+        job.pop(stale, None)
+    job["worker_pid"] = None
+    save_job(job_dir, job)
+    die(f"the {step} relay left a worker log but no relay/started.json or result.json (agy exit code {rc}): a "
+        "research worker may be running with no recorded pid", 2, code="JOB_WORKER_RUNNING",
+        job_id=job.get("job_id") or job_dir.name, worker_pid=None, agy_rc=rc, step=step, seq=seq,
+        hint="nothing was changed and its tracer is left running until the worker writes this step's result or its own "
+             "time limit ends. Once no relay worker of this job runs, start a new job (a new job id); it can fetch "
+             "the research of this conversation with `collect --url <its conversation URL>`")
+
+
 def cmd_approve(a) -> int:
     job_dir = resolve_job_dir(a.job, must_exist=True)
     job = load_job(job_dir)
@@ -3071,7 +3095,8 @@ def cmd_approve(a) -> int:
     result_file = relay_dir / "result.json"
     started_file = relay_dir / "started.json"
     # X2-B-2: a staged report already at this seq's path (planted, or left over) never passes as this step's
-    for f in (result_file, started_file, staged_report_path(job_dir, seq)):
+    # R6 window: a worker log left by an earlier step must not pass as this step's spawn evidence
+    for f in (result_file, started_file, staged_report_path(job_dir, seq), _worker_spawn_evidence(relay_dir, "approve")):
         if f.exists():
             f.unlink()
 
@@ -3126,6 +3151,8 @@ def cmd_approve(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
+    if started is None and res_now is None and _worker_spawn_evidence(relay_dir, "approve").exists():
+        _worker_may_run_without_record(job_dir, job, "approve", seq, rc)
     if started is None and res_now is None:
         # X2-B-5: no worker recorded and no result (agy failed): nothing will write this seq's result.json, with or
         # without --no-wait - stop and enforce the tracer now and fail the step instead of polling to STREAM_TIMEOUT
@@ -3621,7 +3648,7 @@ def run_cmd_auto(a) -> int:
     # a reused job dir restarts at seq 1: nothing an earlier run left may pass as this run's (the relay's started.json
     # dedupe would otherwise return the old worker and its old result)
     for stale in (relay_dir / "result.json", relay_dir / "started.json", relay_dir / "conversation.json",
-                  staged_report_path(job_dir, seq)):
+                  staged_report_path(job_dir, seq), _worker_spawn_evidence(relay_dir, "auto")):
         with contextlib.suppress(OSError):
             stale.unlink()
     dr_skill_dir = resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None))
@@ -3675,6 +3702,8 @@ def run_cmd_auto(a) -> int:
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     pid = (started or {}).get("worker_pid") or (started or {}).get("pid")
+    if started is None and res_now is None and _worker_spawn_evidence(relay_dir, "auto").exists():
+        _worker_may_run_without_record(job_dir, job, "auto", seq, rc)
     if started is None and res_now is None:
         # X2-B-5: no worker recorded and no result (agy failed): nothing will write this seq's result.json, with or
         # without --no-wait - stop and enforce the tracer now and fail the step instead of polling to STREAM_TIMEOUT

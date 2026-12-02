@@ -4,11 +4,14 @@ recorded. Fakes only (FakeFg, a fake clock, FakeProc); no real tracer process or
 from __future__ import annotations
 
 import sandbox  # noqa: F401  (must stay the first import: blocks real-app access)
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -80,15 +83,32 @@ class BlindTracerUnmeasuredTest(unittest.TestCase):
         self.assertNotIn(fg.get("reason"), ("sample_errors", "no_pid_inventory"), fg)
 
     def test_enforce_fails_closed_outside_the_sandbox(self):
-        self.write_end("r_blind", violated=False, samples=3, sample_errors=3,
-                       ours={"foreground_events": 0, "visible_window_samples": 0, "pid_refreshes": 1,
-                             "pid_refresh_errors": 0})
-        fg = self.stop("r_blind")
-        self.assertEqual(fg["reason"], "sample_errors")
-
         class A:
             _platform, _sandbox = "win32", False
-        self.assertFalse(dr._fg_unmeasured_allowed(A()))
+
+        cases = (
+            ("sample_errors", dict(samples=3, sample_errors=3,
+                                   ours={"foreground_events": 0, "visible_window_samples": 0, "pid_refreshes": 1,
+                                         "pid_refresh_errors": 0})),
+            ("no_pid_inventory", dict(samples=3, sample_errors=0,
+                                      ours={"foreground_events": 0, "visible_window_samples": 0,
+                                            "pid_refreshes": 0, "pid_refresh_errors": 2})),
+        )
+        for reason, end in cases:
+            with self.subTest(reason):
+                job_dir = Path(self.job) / reason
+                job_dir.mkdir()
+                job = {"job_id": reason, "job_dir": str(job_dir), "status": "running", "seq": 1}
+                (job_dir / "job.json").write_text(json.dumps(job), encoding="utf-8")
+                self.job = str(job_dir)
+                self.write_end("r_" + reason, violated=False, **end)
+                fg = self.stop("r_" + reason)
+                self.assertEqual(fg["reason"], reason)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),                         self.assertRaises(SystemExit) as cm:
+                    dr._enforce_fg_invariant(job_dir, job, {}, fg, a=A())
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(json.loads(out.getvalue()).get("code"), "FOREGROUND_UNMEASURED")
 
 
 if __name__ == "__main__":
