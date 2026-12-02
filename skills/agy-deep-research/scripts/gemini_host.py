@@ -24,7 +24,9 @@ WM_CLOSE fails (error 1400), so closing is the app menu from a thread on that de
 then a same-desktop WM_CLOSE, then TerminateProcess of our verified process tree only.
 Host never acts on the user's Gemini: "user running" is re-read right before a D1 launch, a Gemini.exe it cannot
 inspect counts as the user's, and anything we launched is closed again before a refusal. State lives in
-%LOCALAPPDATA%\agy-deep-research\host.json (written atomically; never under the app's directory).
+%LOCALAPPDATA%\agy-deep-research\host.json (written atomically; never under the app's directory). Right before a
+launch creates a Gemini process host.json also carries pending_launch {at, mode, desktop}, cleared once the launched
+instance is recorded or the launch fails, so the R6 foreground tracer counts that launch as ours from its first moment.
 """
 from __future__ import annotations
 
@@ -556,6 +558,28 @@ class Host:
         _write_json_atomic(self.cfg.state_path, rec)
         return True
 
+    def _set_pending_launch(self, mode: str) -> None:
+        """Right before our launch creates a Gemini process: host.json gets pending_launch {at, mode, desktop} (any
+        record already there is kept) so the R6 tracer counts a process of that launch as ours even before the
+        instance is recorded (a D1 launch may land on the default desktop)."""
+        rec = self.load_state() or {}
+        rec["pending_launch"] = {"at": self.cfg.clock(), "mode": mode, "desktop": self.cfg.desktop}
+        _write_json_atomic(self.cfg.state_path, rec)
+
+    def _clear_pending_launch(self) -> None:
+        """The launch failed (a recorded instance rewrites host.json without pending_launch)."""
+        rec = self.load_state()
+        if rec is None or "pending_launch" not in rec:
+            return
+        rec.pop("pending_launch", None)
+        try:
+            if rec:
+                _write_json_atomic(self.cfg.state_path, rec)
+            else:
+                os.remove(self.cfg.state_path)
+        except OSError:
+            pass
+
     def _clear_state(self, browser_pid: Optional[int]) -> None:
         rec = self.load_state()
         if rec is not None and browser_pid is not None and rec.get("browser_pid") == browser_pid:
@@ -575,17 +599,23 @@ class Host:
         if not self.os.open_desktop(self.cfg.desktop):
             self.os.create_desktop(self.cfg.desktop)
 
-    def _launch(self, cmd: str) -> float:
+    def _launch(self, cmd: str, mode: str) -> float:
         self._ensure_desktop()
         t0 = self.cfg.clock()
         if self._launch_t0 is None:
             self._launch_t0 = t0
-        self.os.launch(cmd, self._station_desktop(), self._env(), self.cfg.profile_dir)
+        self._set_pending_launch(mode)
+        try:
+            self.os.launch(cmd, self._station_desktop(), self._env(), self.cfg.profile_dir)
+        except BaseException:
+            self._clear_pending_launch()
+            raise
         return t0
 
     def _fail(self, code: str, reason: Optional[str]) -> HostError:
         """Before refusing after a launch of ours: terminate what that launch started (verified, ours only)."""
         if self._launch_t0 is not None:
+            self._clear_pending_launch()
             since = self._launch_t0 - LAUNCH_SLACK_S
             byid = self._procs()
             victims = {pid: p for pid, p in byid.items() if self._ours_d2(p, since)}
@@ -641,7 +671,7 @@ class Host:
         cfg = self.cfg
         cmd = build_launch_command(cfg.stub, cfg.profile_dir, list(cfg.flags))
         before = self.os.local_state_mtime(cfg.profile_dir)
-        t0 = self._launch(cmd)
+        t0 = self._launch(cmd, "D2")
         seen: set = set()
         while True:
             byid = self._procs()
@@ -668,7 +698,7 @@ class Host:
 
     def _launch_d1(self, reason: Optional[str]) -> HostSession:
         cfg = self.cfg
-        t0 = self._launch(build_launch_command(cfg.stub, None, []))
+        t0 = self._launch(build_launch_command(cfg.stub, None, []), "D1")
         while True:
             found = self._instance_on_desktop(self._procs())
             if found is not None and found[0] == "D1":

@@ -535,6 +535,96 @@ class AbortTests(unittest.TestCase):
                     fn(env)
 
 
+class PendingLaunchTests(unittest.TestCase):
+    """B5 fix 2 ruling 9: host.json carries pending_launch {at, mode, desktop} from right before the Gemini process is
+    created until the launched instance is recorded or the launch fails (fg_tracer treats such a launch as ours)."""
+
+    def test_d2_launch_records_pending_then_clears_it(self):
+        fake = FakeOS()
+        host = make_host(fake)
+        seen = []
+
+        def on_launch(cmd, desk):
+            seen.append((host.load_state() or {}).get("pending_launch"))
+            start_d2_instance(fake)
+        fake.on_launch = on_launch
+        s = host.ensure(None)
+        self.assertEqual(s.mode, "D2")
+        self.assertEqual(seen, [{"at": T0, "mode": "D2", "desktop": OURS}])
+        rec = host.load_state()
+        self.assertNotIn("pending_launch", rec)
+        self.assertEqual(rec["browser_pid"], 7000)
+
+    def test_d1_fallback_records_its_own_pending_launch(self):
+        fake = FakeOS()
+        host = make_host(fake)
+        seen = []
+
+        def guard_exit(cmd, desk):
+            seen.append((host.load_state() or {}).get("pending_launch"))
+            if UDD in cmd:
+                fake.at(1.0, lambda: fake.add_proc(7000, 4242, '"%s" %s' % (APP, UDD)))
+                fake.at(2.0, lambda: fake.kill(7000))
+            else:
+                fake.at(1.0, lambda: fake.add_proc(8000, 4343, '"%s"' % APP))
+                fake.at(2.0, lambda: fake.add_window(OURS, 8000))
+        fake.on_launch = guard_exit
+        s = host.ensure(None)
+        self.assertEqual(s.mode, "D1")
+        self.assertEqual([x["mode"] for x in seen], ["D2", "D1"])
+        self.assertGreater(seen[1]["at"], seen[0]["at"])
+        self.assertEqual(seen[1]["desktop"], OURS)
+        self.assertNotIn("pending_launch", host.load_state())
+
+    def test_pinned_d1_launch_records_d1(self):
+        fake = FakeOS()
+        host = make_host(fake)
+        seen = []
+
+        def d1(cmd, desk):
+            seen.append((host.load_state() or {}).get("pending_launch"))
+            fake.at(1.0, lambda: fake.add_proc(8000, 4343, '"%s"' % APP))
+            fake.at(2.0, lambda: fake.add_window(OURS, 8000))
+        fake.on_launch = d1
+        host.ensure("D1")
+        self.assertEqual(seen, [{"at": T0, "mode": "D1", "desktop": OURS}])
+        self.assertNotIn("pending_launch", host.load_state())
+
+    def test_failed_launch_clears_pending_launch(self):
+        fake = FakeOS()
+        host = make_host(fake)
+        with self.assertRaises(gh.HostError):
+            host.ensure(None)   # timeout: nothing ever starts
+        self.assertIsNone((host.load_state() or {}).get("pending_launch"))
+
+    def test_launch_call_raising_clears_pending_launch(self):
+        fake = FakeOS()
+        host = make_host(fake)
+
+        def boom(cmd, desk):
+            raise OSError("CreateProcessW failed")
+        fake.on_launch = boom
+        with self.assertRaises(OSError):
+            host.ensure(None)
+        self.assertIsNone((host.load_state() or {}).get("pending_launch"))
+
+    def test_pending_launch_keeps_an_existing_record(self):
+        fake = FakeOS()
+        host = make_host(fake)
+        gh._write_json_atomic(host.cfg.state_path, {"mode": "D2", "browser_pid": 1234, "browser_created": 1.0,
+                                                    "last_job": "old"})
+        seen = []
+
+        def on_launch(cmd, desk):
+            seen.append(dict(host.load_state() or {}))
+            start_d2_instance(fake)
+        fake.on_launch = on_launch
+        host.ensure(None)
+        self.assertEqual(seen[0]["browser_pid"], 1234)
+        self.assertEqual(seen[0]["pending_launch"]["mode"], "D2")
+        self.assertNotIn("pending_launch", host.load_state())
+
+
 class StateFileTests(unittest.TestCase):
     def _ensure(self):
         fake = FakeOS()

@@ -7,9 +7,11 @@ It records, per change, only the foreground process image basename and whether i
 whether it belongs to OUR instance. "Ours" = a pid of our verified instance tree: `our_pids()` is a callable that
 returns the pids (in detached mode `host_pids_source`: `gemini_host.Host.instances()`, any Gemini process tree
 matching our dedicated `--user-data-dir`, and the verified tree of the session in `host.json` / the job's
-`relay/driver_state.json` so even a D1 instance that lands on the default desktop is caught); it is called again
-every `refresh_s` because our instance may start after the tracer, and every pid it ever returned stays ours for
-the tracer's lifetime, so a foreground event seen before the pid was known is re-classified at stop(). The user's
+`relay/driver_state.json` so even a D1 instance that lands on the default desktop is caught, and every Gemini process
+of a launch host.json marks as `pending_launch`); it is called again every `refresh_s` because our instance may start
+after the tracer - and at once (rate-limited per pid) when a sample sees a foreground or visible window of a Gemini
+pid not yet known as ours - and every pid it ever returned stays ours for the tracer's lifetime, so a foreground
+event seen before the pid was known is re-classified at stop(). The user's
 own Gemini windows are visible and come to the foreground on the default desktop all the time (live 2026-11-27:
 58 foreground changes, ours 0): they are counted (`gemini_foreground_events`, `visible_windows`) but are never a
 violation. Violation = one of our pids owned the foreground window, or owned a visible top-level window on this
@@ -21,17 +23,21 @@ lazily) and refuses every call with gemini_host.HostRefused("sandbox") under AGY
 Detached mode (started by deep_research.py on the user's default desktop around each agy relay step — never by
 relay_step.py, which runs on agy's hidden `exebox-*` desktop):
 
-    python -I fg_tracer.py --job <job dir> [--watch-pid <pid>] [--stop-file <path>...] [--run-id ID]
+    python -I fg_tracer.py --job <job dir> [--watch-pid <pid>] [--stop-file <path>...] [--stop-seq N] [--run-id ID]
                            [--max-s SEC] [--stop-on-eof] [--seed-pid PID...]
 
 appends one scrubbed JSON object per line to `<job>/relay/foreground.jsonl` (protected from agy by the agy-delegate
-confine hook; `--job` and every `--stop-file` must resolve inside the given job directory): a `start` record, one
+confine hook). A `--stop-file` is accepted only inside the tool fg dir `%LOCALAPPDATA%\agy-deep-research\fg\` (the
+tracer derives it itself, like host.json; it is out of agy's reach, agy works in the job dir) or when it is exactly
+`<job>/relay/result.json`, which stops the tracer only once it parses as a JSON object whose `seq` equals `--stop-seq`
+(required with it): a stale result.json of an earlier step or one caught mid-write never stops it. A `start` record, one
 `foreground` record per foreground change, one `visible` record per change of the visible-Gemini-window state, and
 an `end` record with the summary. Every record carries `run` and holds only event names, times, counts, process
 image basenames and booleans. For synchronous steps (`plan`, `edit`, `collect` wait) `deep_research.py` passes
 `--watch-pid` and `--stop-on-eof`; for detached-worker steps (`approve`, `auto`, `collect --detach`, including
-`--no-wait`) it passes `--stop-file <job>/relay/result.json` (plus a per-run stop file) so the tracer stays alive
-on the default desktop until the worker finishes and writes `result.json`, or `--max-s` seconds pass.
+`--no-wait`) it passes `--stop-file <job>/relay/result.json --stop-seq <seq>` plus a per-run stop file in the tool
+fg dir, so the tracer stays alive on the default desktop until the worker writes this step's `result.json`, the
+stop file appears, or `--max-s` seconds pass.
 Exit codes: 0 ok | 3 environment error (refused, no Win32) | 5 bad arguments. Python 3.9+, stdlib only.
 """
 from __future__ import annotations
@@ -66,6 +72,14 @@ WATCH_EVERY_S = 0.5
 MAX_EVENTS = 100000
 DEFAULT_DESKTOP = "Default"
 DRIVER_STATE_REL = os.path.join("relay", "driver_state.json")
+RESULT_REL = os.path.join("relay", "result.json")
+FG_DIR_NAME = "fg"
+UNSEEN_REFRESH_S = 5.0   # an unseen Gemini pid forces at most one pid refresh per this many seconds
+
+
+def tool_fg_dir() -> str:
+    """%LOCALAPPDATA%\\agy-deep-research\\fg - the tool dir of host.json plus `fg` (never taken from argv)."""
+    return os.path.join(os.path.dirname(gemini_host.default_state_path()), FG_DIR_NAME)
 
 
 def now_iso() -> str:
@@ -101,10 +115,12 @@ class FgTracer:
 
     def __init__(self, os_api: FgOS, period_s: float = 0.02, our_pids: Optional[Callable[[], Iterable[int]]] = None,
                  refresh_s: float = 1.0, window_every: int = 10, clock: Callable[[], float] = time.monotonic,
-                 on_record: Optional[Callable[[dict], None]] = None):
+                 on_record: Optional[Callable[[dict], None]] = None, unseen_refresh_s: float = UNSEEN_REFRESH_S):
         self.os, self.period_s = os_api, float(period_s)
         self._our_pids_fn = our_pids
         self.refresh_s, self.window_every = float(refresh_s), max(1, int(window_every))
+        self.unseen_refresh_s = float(unseen_refresh_s)
+        self._unseen_at: dict = {}   # pid -> clock of the last refresh that pid forced
         self.clock, self.on_record = clock, on_record
         self.ours: set = set()
         self.t0: Optional[float] = None
@@ -145,6 +161,21 @@ class FgTracer:
         with self._lock:
             return bool(pid) and pid in self.ours
 
+    def _refresh_for_unseen(self, pids: Iterable[int]) -> None:
+        """A Gemini pid not yet ours owns the foreground or a visible window: refresh our pids now (bypassing
+        refresh_s) before the sample is classified. Rate-limited per pid, so the user's own Gemini window does not
+        force an inventory every sample."""
+        if self._our_pids_fn is None:
+            return
+        now = self.clock()
+        due = [p for p in pids if p and not self._is_ours(p)
+               and (self._unseen_at.get(p) is None or now - self._unseen_at[p] >= self.unseen_refresh_s)]
+        if not due:
+            return
+        for p in due:
+            self._unseen_at[p] = now
+        self.refresh(force=True)
+
     # --- sampling -----------------------------------------------------------------------------------------------
     def _t(self) -> float:
         if self.t0 is None:
@@ -176,6 +207,8 @@ class FgTracer:
             return
         self._last_fg = key
         name = NONE_IMAGE if not key[0] else (_basename(self.os.image(key[1])) if key[1] else "") or UNKNOWN_IMAGE
+        if name.lower() == APP_IMAGE:
+            self._refresh_for_unseen([key[1]])
         if len(self.changes) < MAX_EVENTS:
             self.changes.append((t, key[1], name))
         self._emit({"event": "foreground", "t": t, "image": name, "gemini": name.lower() == APP_IMAGE,
@@ -195,6 +228,7 @@ class FgTracer:
                 images[w.pid] = _basename(self.os.image(w.pid)).lower() if w.pid else ""
             if images[w.pid] == APP_IMAGE:
                 hits.append(w.pid)
+        self._refresh_for_unseen(sorted(set(hits)))
         if hits and len(self.visible) < MAX_EVENTS:
             self.visible.append((t, tuple(sorted(set(hits)))))
         state = (len(set(hits)), any(self._is_ours(p) for p in hits))
@@ -348,6 +382,13 @@ class Win32FgOS:
             k.CloseHandle(h)
 
 
+def _same_path(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except (OSError, ValueError):
+        return False
+
+
 def _inside_dir(base: str, target: str) -> bool:
     """True only when `target` (after resolving symlinks and '..') lies strictly inside `base`."""
     try:
@@ -381,30 +422,73 @@ def _tree_pids(pid: int, byid: dict) -> List[int]:
     return [p.pid for p in gemini_host.Host._tree(root, byid)]
 
 
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def _session_record_pids(rec: Optional[dict], byid: dict, profile_dir: str, *, require_created: bool) -> List[int]:
-    """Verified process tree for a browser_pid recorded in host.json or relay/driver_state.json."""
+    """Verified process tree for a browser_pid recorded in host.json (`require_created`: its `mode` and the
+    `browser_created` time must match the live process) or relay/driver_state.json (its `host_mode`, and `at` must be
+    numeric with the process created no later than `at` + LAUNCH_SLACK_S). Mode exactly "D1" or "D2", browser_pid a
+    positive int, and the command line must match the mode (D2: our --user-data-dir; D1: none). Anything missing or
+    malformed yields no pids - never a guess."""
     if not isinstance(rec, dict):
         return []
     raw_pid = rec.get("browser_pid")
     if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
         return []
+    mode = rec.get("mode" if require_created else "host_mode")
+    if not isinstance(mode, str) or mode not in ("D1", "D2"):
+        return []
     proc = byid.get(raw_pid)
     if proc is None:
         return []
-    mode = rec.get("mode") or rec.get("host_mode")
     if require_created:
-        if not gemini_host._same_process(rec, proc.pid, proc.created):
+        if not _is_number(rec.get("browser_created")) or not gemini_host._same_process(rec, proc.pid, proc.created):
             return []
     else:
         at = rec.get("at")
-        if isinstance(at, (int, float)) and not isinstance(at, bool):
-            if proc.created > float(at) + gemini_host.LAUNCH_SLACK_S:
-                return []
+        if not _is_number(at) or proc.created > float(at) + gemini_host.LAUNCH_SLACK_S:
+            return []
     if mode == "D2" and not gemini_host.is_our_instance(proc, profile_dir):
         return []
     if mode == "D1" and gemini_host.parse_user_data_dir(proc.cmdline) is not None:
         return []
     return _tree_pids(raw_pid, byid)
+
+
+def _pending_launch_pids(rec: Optional[dict], byid: dict, profile_dir: str, now: float) -> List[int]:
+    """host.json `pending_launch` {at, mode, desktop}: gemini_host records it right before it creates the Gemini
+    process. While it is younger than the launch window (START_TIMEOUT_S), every Gemini process created at/after
+    `at` - LAUNCH_SLACK_S that matches the pending mode (D2: our --user-data-dir; D1: no --user-data-dir) is ours,
+    with its tree (the whole tree of its browser when that browser matches too, else the process and its children):
+    a D1 launch that lands on the default desktop counts as ours from its first moment."""
+    pl = rec.get("pending_launch") if isinstance(rec, dict) else None
+    if not isinstance(pl, dict):
+        return []
+    mode, at = pl.get("mode"), pl.get("at")
+    if not isinstance(mode, str) or mode not in ("D1", "D2") or not _is_number(at):
+        return []
+    age = now - float(at)
+    if age > gemini_host.START_TIMEOUT_S or age < -gemini_host.LAUNCH_SLACK_S:
+        return []
+    cutoff = float(at) - gemini_host.LAUNCH_SLACK_S
+
+    def match(p) -> bool:
+        if p.created < cutoff:
+            return False
+        if mode == "D2":
+            return gemini_host.is_our_instance(p, profile_dir)
+        return gemini_host.parse_user_data_dir(p.cmdline) is None
+
+    found: set = set()
+    for p in byid.values():
+        if p.pid in found or not match(p):
+            continue
+        root = gemini_host.Host._root(p.pid, byid)
+        top = root if root is not None and match(root) else p
+        found.update(tp.pid for tp in gemini_host.Host._tree(top, byid))
+    return sorted(found)
 
 
 def host_pids_source(host, job: Optional[str] = None,
@@ -414,7 +498,8 @@ def host_pids_source(host, job: Optional[str] = None,
     - any inspected Gemini process (and its verified tree) matching our dedicated data dir (`--user-data-dir`),
       including any Gemini window on the Default desktop whose tree matches the dedicated data dir;
     - the verified process tree of the session recorded in host.json (catches a D1 instance that ended up on the
-      Default desktop) and in <job>/relay/driver_state.json, plus any live `seed_pids`."""
+      Default desktop) and in <job>/relay/driver_state.json, plus any live `seed_pids`;
+    - while host.json carries a young `pending_launch`, the processes of that launch (see _pending_launch_pids)."""
     def pids() -> List[int]:
         found: set = set()
         for inst in host.instances():
@@ -455,6 +540,8 @@ def host_pids_source(host, job: Optional[str] = None,
             except Exception:  # noqa: BLE001
                 host_rec = None
         found.update(_session_record_pids(host_rec, byid, profile_dir, require_created=True))
+        clock = getattr(getattr(host, "cfg", None), "clock", None) or time.time
+        found.update(_pending_launch_pids(host_rec, byid, profile_dir, clock()))
         found.update(_session_record_pids(_read_driver_state(job), byid, profile_dir, require_created=False))
         if seed_pids is not None:
             for raw in (seed_pids() or ()):
@@ -513,20 +600,50 @@ def jsonl_path(job: str) -> str:
     return os.path.realpath(path)
 
 
+def stop_file_kind(job: str, path: str) -> Optional[str]:
+    """"result" when `path` is exactly <job>/relay/result.json, "fg" when it lies inside the tool fg dir (computed
+    here, never from argv), else None (refused: a file in agy's work dir could be planted to stop the trace)."""
+    if _same_path(path, os.path.join(os.path.realpath(job), RESULT_REL)):
+        return "result"
+    try:
+        fg_dir = tool_fg_dir()
+    except ValueError:   # LOCALAPPDATA unset: no tool fg dir, nothing but result.json can stop the tracer
+        return None
+    if _inside_dir(fg_dir, path):
+        return "fg"
+    return None
+
+
+def result_has_seq(path: str, seq: Optional[int]) -> bool:
+    """result.json parses as a JSON object whose `seq` is exactly `seq` (a stale or half-written one never stops)."""
+    if seq is None:
+        return False
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    got = data.get("seq") if isinstance(data, dict) else None
+    return isinstance(got, int) and not isinstance(got, bool) and got == seq
+
+
 def run_detached(job: str, watch_pid: Optional[int], os_api: FgOS,
                  our_pids: Optional[Callable[[], Iterable[int]]],
                  run_id: str = "", max_s: float = DEFAULT_MAX_S, period_s: float = 0.02,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
                  stop_event: Optional[threading.Event] = None,
-                 stop_files: Iterable[str] = ()) -> dict:
-    """Trace until the watched pid ends, a stop file appears, `stop_event` is set, or `max_s` passes; returns the
-    end record."""
+                 stop_files: Iterable[str] = (), stop_seq: Optional[int] = None) -> dict:
+    """Trace until the watched pid ends, a stop file appears (result.json: only once it holds `stop_seq`),
+    `stop_event` is set, or `max_s` passes; returns the end record."""
     job_real = os.path.realpath(job)
     stop_list = []
     for sf in stop_files:
-        if not _inside_dir(job_real, sf):
-            raise ValueError("stop file resolves outside the job directory")
-        stop_list.append(sf)
+        kind = stop_file_kind(job_real, sf)
+        if kind is None:
+            raise ValueError("stop file is neither in the tool fg dir nor the job's relay/result.json")
+        if kind == "result" and stop_seq is None:
+            raise ValueError("relay/result.json as a stop file needs the step's seq")
+        stop_list.append((kind, sf))
     writer = JsonlWriter(jsonl_path(job_real), run_id, job=job_real)
     tracer = FgTracer(os_api, period_s=period_s, our_pids=our_pids, clock=clock, on_record=writer)
     t0 = clock()
@@ -544,7 +661,8 @@ def run_detached(job: str, watch_pid: Optional[int], os_api: FgOS,
         now = clock()
         if stop_event is not None and stop_event.is_set():
             reason = "stopped"
-        elif stop_list and any(os.path.exists(sf) for sf in stop_list):
+        elif stop_list and any(result_has_seq(sf, stop_seq) if kind == "result" else os.path.exists(sf)
+                               for kind, sf in stop_list):
             reason = "stop_file"
         elif watch_pid and (last_watch is None or now - last_watch >= WATCH_EVERY_S):
             last_watch = now
@@ -587,17 +705,24 @@ def _stdin_eof_event() -> threading.Event:
     return ev
 
 
-def main(argv=None, parts_factory: Optional[Callable[[], Tuple[FgOS, Callable[[], Iterable[int]]]]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="R6 foreground tracer (detached mode): writes <job>/relay/foreground.jsonl")
     p.add_argument("--job", required=True, help="job directory")
     p.add_argument("--watch-pid", type=int, default=None, help="exit when this process ends")
     p.add_argument("--stop-file", action="append", default=[],
-                   help="exit when this file (resolved inside --job) appears")
+                   help="exit when this file appears: inside %%LOCALAPPDATA%%\\agy-deep-research\\fg, or exactly "
+                        "<job>/relay/result.json (then only once its seq equals --stop-seq)")
+    p.add_argument("--stop-seq", type=int, default=None, help="the step's seq <job>/relay/result.json must carry")
     p.add_argument("--seed-pid", action="append", type=int, default=[],
                    help="additional verified pid of our instance")
     p.add_argument("--run-id", default="", help="tag written on every record")
     p.add_argument("--max-s", type=float, default=DEFAULT_MAX_S, help="exit after this many seconds")
     p.add_argument("--stop-on-eof", action="store_true", help="exit when stdin reaches EOF")
+    return p
+
+
+def main(argv=None, parts_factory: Optional[Callable[[], Tuple[FgOS, Callable[[], Iterable[int]]]]] = None) -> int:
+    p = build_arg_parser()
     try:
         a = p.parse_args(argv)
     except SystemExit:
@@ -611,12 +736,15 @@ def main(argv=None, parts_factory: Optional[Callable[[], Tuple[FgOS, Callable[[]
         return 5
     if any(sp <= 0 for sp in a.seed_pid):
         return 5
+    if a.stop_seq is not None and a.stop_seq < 0:
+        return 5
     try:
         out_path = jsonl_path(job)
     except ValueError:
         return 5
     for sf in a.stop_file:
-        if not _inside_dir(job, sf):
+        kind = stop_file_kind(job, sf)
+        if kind is None or (kind == "result" and a.stop_seq is None):
             return 5
     seed_fn = (lambda: list(a.seed_pid)) if a.seed_pid else None
     try:
@@ -634,7 +762,7 @@ def main(argv=None, parts_factory: Optional[Callable[[], Tuple[FgOS, Callable[[]
     stop = _stdin_eof_event() if a.stop_on_eof else None
     try:
         end = run_detached(job, a.watch_pid, os_api, our_pids, run_id=a.run_id, max_s=a.max_s,
-                           stop_event=stop, stop_files=a.stop_file)
+                           stop_event=stop, stop_files=a.stop_file, stop_seq=a.stop_seq)
     except ValueError:
         return 5
     return 3 if end.get("reason") == "refused" else 0
