@@ -20,10 +20,10 @@ Every job subcommand takes `--job` (aliases `--job-dir`, `-j`).
 | `setup` | `[--target-dir DIR]` | Copies the bundled scripts and `references/SKILL.md` into the agy skill dir. |
 | `compose-prompt` | `--objective TEXT` `[--goal TEXT]` `[--context-scope TEXT]` `[--axes TEXT]...` `[--sources-policy TEXT]` `[--output-spec TEXT]` `[--workspace-sources TEXT]` `[--entities TEXT]...` `[--metrics TEXT]...` `[--exclusions TEXT]` `[--prompt-out FILE]` `[--goal-out FILE]` | Prints (and optionally writes) a 5-block XML prompt and a goal rubric. Starts nothing. |
 | `init` | `[--job ID]` `[--browser {chrome,app}]` `--prompt TEXT` \| `--prompt-file FILE` `--goal TEXT` \| `--goal-file FILE` `[--out PATH]` `[--compose-xml]` `[--strict-xml]` + compose flags | Creates the job, writes `prompt.md` / `goal.md`, locks model settings. Output `warnings` lists sensitive-keyword hits, `architecture_warnings` lists local-path and JSON-only traps. |
-| `plan` | `--job ID` `[--deadline SEC]` `[--strict-xml]` `[--show]` | Runs the plan step, cancels the auto-start countdown, saves `plan_v1.md`. |
-| `edit` | `--job ID` `--feedback TEXT` \| `--feedback-file FILE` `[--allow-questions]` `[--deadline SEC]` `[--show]` | Sends imperative feedback, saves `plan_vN.md`. |
-| `approve` | `--job ID` `--reason TEXT` `[--out PATH]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` `[--show]` | Approval gate, then starts the detached research. Without `--no-wait` it streams progress and finalizes the report. |
-| `auto` | `init` options (including `--browser`) + `[--reason TEXT]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` `[--show]` | `init` + unreviewed research + report gates. |
+| `plan` | `--job ID` `[--deadline SEC]` `[--strict-xml]` | Runs the plan step, cancels the auto-start countdown, saves `plan_v1.md`. |
+| `edit` | `--job ID` `--feedback TEXT` \| `--feedback-file FILE` `[--allow-questions]` `[--deadline SEC]` | Sends imperative feedback, saves `plan_vN.md`. |
+| `approve` | `--job ID` `--reason TEXT` `[--out PATH]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | Approval gate, then starts the detached research. Without `--no-wait` it streams progress and finalizes the report. |
+| `auto` | `init` options (including `--browser`) + `[--reason TEXT]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | `init` + unreviewed research + report gates. |
 | `status` | `--job ID` | Job state, worker pid liveness, latest progress. `ready_to_collect` means the worker finished. |
 | `collect` | `--job ID` `[--out PATH]` `[--url URL]` `[--no-wait]` `[--detach]` `[--timeout SEC]` `[--poll-interval SEC]` | Fetches the report from the job's own conversation and runs the report gates. Never starts a research (`COLLECT_WOULD_START`). `--url` binds a job that never recorded its conversation. |
 

@@ -1842,13 +1842,16 @@ def cmd_app(a) -> int:
 # --------------------------------------------------------------------------- R6 foreground tracer (default desktop)
 # deep_research.py runs on the user's default desktop (never inside agy's hidden exebox-* desktop), so every
 # plan / edit / approve / collect / auto step starts fg_tracer.py here and merges <job>/relay/foreground.jsonl
-# into the step result. Outside the test sandbox on Windows (without explicit visible/debug mode), an unmeasured
-# step fails closed with FOREGROUND_UNMEASURED (exit 2).
+# into the step result. Outside the test sandbox on Windows an unmeasured step fails closed with
+# FOREGROUND_UNMEASURED (exit 2): a tracer that cannot start (or writes no `start` record in time) stops the step
+# before the relay runs. There is no visible-mode excuse for job steps (`--show` is for signin / doctor only).
+# Per-run stop files live in the tool fg dir (%LOCALAPPDATA%\agy-deep-research\fg), out of agy's reach.
 FG_TRACER = "fg_tracer.py"
 FG_JSONL = "foreground.jsonl"
 FG_START_WAIT_S = 5.0
 FG_STOP_WAIT_S = 5.0
 FG_DETACHED_FLAGS = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console window
+FG_UNMEASURED_REASONS = ("no_end_record", "max_duration", "refused")   # an end without a whole trace
 
 
 def _is_windows_env(a=None, platform: str | None = None) -> bool:
@@ -1869,6 +1872,8 @@ def _in_test_sandbox(a=None, sandbox: bool | None = None) -> bool:
 
 def _fg_unmeasured_allowed(a=None, *, visible_mode: bool = False,
                            platform: str | None = None, sandbox: bool | None = None) -> bool:
+    """Inside the test sandbox or off Windows an unmeasured trace is allowed. `visible_mode` is for the signin /
+    doctor callers only (spec 20-11): job steps never pass it."""
     return bool(visible_mode or _in_test_sandbox(a, sandbox) or not _is_windows_env(a, platform))
 
 
@@ -1911,55 +1916,107 @@ def fg_summary_from_lines(lines: list[dict]) -> dict:
     }
 
 
+def _fg_proc_created(pid) -> int | None:
+    """Creation time (FILETIME) of `pid`, to recognise our tracer again before a kill; None off Windows or in the
+    test sandbox (no real process is ever opened there)."""
+    if os.environ.get("AGY_DR_TEST_SANDBOX") == "1" or not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            t = [ctypes.c_ulonglong() for _ in range(4)]
+            if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+                return None
+            return int(t[0].value)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001 - unknown: the tracer is then never killed by pid
+        return None
+
+
+def _kill_tracer_pid(pid, created) -> bool:
+    """TerminateProcess our detached tracer, only when `pid` still has the recorded creation time (a reused pid is
+    never touched). False when it cannot be verified (no creation time recorded, off Windows, test sandbox)."""
+    if created is None or os.environ.get("AGY_DR_TEST_SANDBOX") == "1" or not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x0001 | 0x1000, False, int(pid))   # PROCESS_TERMINATE | QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            t = [ctypes.c_ulonglong() for _ in range(4)]
+            if not k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)) or int(t[0].value) != int(created):
+                return False
+            return bool(k32.TerminateProcess(h, 1))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def start_fg_tracer(
     job: str | Path,
     relay_dir: str | Path,
     run_id: str,
     max_s: float,
     *,
+    seq: int | None = None,
     detached_worker: bool = False,
-    visible_mode: bool = False,
     platform: str | None = None,
     sandbox: bool | None = None,
     popen=None,
-    start_wait_s: float = FG_START_WAIT_S,
+    start_wait_s: float | None = None,
 ) -> dict:
     """R6: start fg_tracer.py detached on this (default) desktop with `-I`, list argv, no shell, sys.executable,
     DETACHED_PROCESS, cwd = the job.
     - Sync steps (detached_worker=False): watches this process (`--watch-pid`, `--stop-on-eof`, stdin=PIPE).
-    - Detached worker steps (detached_worker=True): watches `<job>/relay/result.json` and a per-run stop file
-      (`<job>/relay/fg_stop_<run_id>`, stdin=DEVNULL) so the tracer survives `deep_research.py --no-wait` and
-      exits cleanly when the worker writes `relay/result.json`.
-    Never started inside the test sandbox or in explicit visible/debug mode."""
+    - Detached worker steps (detached_worker=True): watches `<job>/relay/result.json` for this step's `seq`
+      (`--stop-seq`) and a per-run stop file in the tool fg dir (`%LOCALAPPDATA%\\agy-deep-research\\fg\\stop_<run>`,
+      out of agy's reach; stdin=DEVNULL) so the tracer survives `deep_research.py --no-wait` and exits cleanly when
+      the worker writes this step's `relay/result.json`.
+    `started` is True once the tracer wrote its `start` record within `start_wait_s`. Never started inside the test
+    sandbox."""
+    if detached_worker and seq is None:
+        raise ValueError("a detached-worker tracer needs the step's seq")
     job_str = str(Path(job).resolve())
     relay_str = str(Path(relay_dir).resolve())
-    stop_file = os.path.join(relay_str, f"fg_stop_{run_id}") if detached_worker else None
+    try:
+        stop_file = os.path.join(fg_tracer.tool_fg_dir(), f"stop_{run_id}") if detached_worker else None
+        no_tool_dir = False
+    except ValueError:   # LOCALAPPDATA unset: no place out of agy's reach for the stop file
+        stop_file, no_tool_dir = None, True
     h: dict = {
         "run_id": run_id,
         "path": os.path.join(relay_str, FG_JSONL),
         "proc": None,
         "detached_worker": bool(detached_worker),
         "stop_file": stop_file,
-        "visible_mode": bool(visible_mode),
         "started": False,
     }
     if stop_file and os.path.exists(stop_file):
         with contextlib.suppress(OSError):
             os.unlink(stop_file)
     script = str(SCRIPT_DIR / FG_TRACER)
-    if visible_mode:
-        h["reason"] = "visible_mode"
-    elif _in_test_sandbox(sandbox=sandbox):
+    if _in_test_sandbox(sandbox=sandbox):
         h["reason"] = "sandbox"
     elif not _is_windows_env(platform=platform):
         h["reason"] = "platform"
+    elif no_tool_dir:
+        h["reason"] = "no_tool_dir"
     elif not os.path.isfile(script):
         h["reason"] = "tracer_missing"
     if h.get("reason"):
         return h
     argv = [sys.executable, "-I", script, "--job", job_str]
     if detached_worker:
-        argv += ["--stop-file", os.path.join(relay_str, "result.json"), "--stop-file", stop_file]
+        argv += ["--stop-file", os.path.join(relay_str, "result.json"), "--stop-seq", str(int(seq)),
+                 "--stop-file", stop_file]
         stdin_arg = subprocess.DEVNULL
     else:
         argv += ["--watch-pid", str(os.getpid()), "--stop-on-eof"]
@@ -1980,18 +2037,36 @@ def start_fg_tracer(
         h["reason"] = f"start_failed: {type(e).__name__}"
         return h
     h["pid"] = getattr(h["proc"], "pid", None)
-    t_end = time.time() + float(start_wait_s)
-    while time.time() < t_end and h["proc"].poll() is None:
+    h["created"] = _fg_proc_created(h["pid"]) if h["pid"] else None
+    t_end = time.time() + float(FG_START_WAIT_S if start_wait_s is None else start_wait_s)
+    while True:
         if any(r.get("event") == "start" for r in _fg_lines(h["path"], run_id)):
             h["started"] = True
+            break
+        if time.time() >= t_end or h["proc"].poll() is not None:
             break
         time.sleep(0.05)
     return h
 
 
-def stop_fg_tracer(h: dict | None, *, stop_wait_s: float = FG_STOP_WAIT_S) -> dict:
+def _touch_stop_file(stop_file: str | None) -> bool:
+    if not stop_file or os.path.exists(stop_file):
+        return False
+    try:
+        Path(stop_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(stop_file).write_text("", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
     """Stop the tracer (close stdin or touch its stop file; kill after `stop_wait_s`) and read this run's records
-    from `<job>/relay/foreground.jsonl`. Also handles a persisted `job['fg_tracer']` record from `--no-wait`."""
+    from `<job>/relay/foreground.jsonl`. Also handles a persisted `job['fg_tracer']` record (`--no-wait`, an earlier
+    step): stop file, wait, then a kill verified by pid and creation time.
+    A run without an end record (killed / crashed) or one that ended on `max_duration` is `measured: False` (its
+    reason kept) even when it recorded events; a recorded violation always stays `violated: True`."""
+    wait_s = float(FG_STOP_WAIT_S if stop_wait_s is None else stop_wait_s)
     if not isinstance(h, dict):
         return {"measured": False, "reason": "not_started", "violated": False}
     proc = h.get("proc")
@@ -2003,30 +2078,25 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float = FG_STOP_WAIT_S) -> di
         if not (h.get("detached_worker") or h.get("pid")) or not h.get("path") or not h.get("run_id"):
             return {"measured": False, "reason": "not_started", "violated": False}
         pid = h.get("pid")
-        if stop_file and not os.path.exists(stop_file) and (not pid or pid_alive(pid)):
-            try:
-                Path(stop_file).parent.mkdir(parents=True, exist_ok=True)
-                Path(stop_file).write_text("", encoding="utf-8")
-                created_stop = True
-            except OSError:
-                pass
-        t_end = time.time() + float(stop_wait_s)
-        while time.time() < t_end:
-            lines_now = _fg_lines(h["path"], h["run_id"])
-            if any(r.get("event") == "end" for r in lines_now):
+        if not pid or pid_alive(pid):
+            created_stop = _touch_stop_file(stop_file)
+        t_end = time.time() + wait_s
+        ended = False
+        while True:
+            if any(r.get("event") == "end" for r in _fg_lines(h["path"], h["run_id"])):
+                ended = True
                 break
-            if not pid or not pid_alive(pid):
+            if not pid or not pid_alive(pid) or time.time() >= t_end:
                 break
             time.sleep(0.05)
+        if not ended and pid and pid_alive(pid):
+            h["killed"] = _kill_tracer_pid(pid, h.get("created"))
+            if not h["killed"]:
+                created_stop = False   # unverifiable pid: leave the stop file for the tracer to find (or max_s)
+        h["settled"] = True
     else:
         if h.get("detached_worker"):
-            if stop_file and not os.path.exists(stop_file):
-                try:
-                    Path(stop_file).parent.mkdir(parents=True, exist_ok=True)
-                    Path(stop_file).write_text("", encoding="utf-8")
-                    created_stop = True
-                except OSError:
-                    pass
+            created_stop = _touch_stop_file(stop_file)
         else:
             try:
                 if proc.stdin:
@@ -2034,13 +2104,15 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float = FG_STOP_WAIT_S) -> di
             except OSError:
                 pass
         try:
-            proc.wait(timeout=stop_wait_s)
+            proc.wait(timeout=wait_s)
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
-                proc.wait(timeout=stop_wait_s)
+                proc.wait(timeout=wait_s)
             except Exception:  # noqa: BLE001 - the summary below is rebuilt from the records written so far
                 pass
+        if isinstance(h.get("_job_record"), dict):
+            h["_job_record"]["settled"] = True
     if created_stop and stop_file:
         with contextlib.suppress(OSError):
             os.unlink(stop_file)
@@ -2051,11 +2123,11 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float = FG_STOP_WAIT_S) -> di
     has_events = summary.pop("_has_events", True)
     out = {"measured": True, "late_start": not h.get("started")}
     out.update(summary)
-    if out.get("reason") == "refused":
-        out["measured"] = False
-    elif out.get("reason") == "no_end_record" and not has_events:
+    if out.get("reason") == "no_end_record" and not has_events:
         out["measured"] = False
         out["reason"] = "no_samples"
+    elif out.get("reason") in FG_UNMEASURED_REASONS:
+        out["measured"] = False
     elif "samples" in out and out.get("samples", 0) == 0 and not out.get("violated"):
         out["measured"] = False
         out["reason"] = "no_samples"
@@ -2064,17 +2136,21 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float = FG_STOP_WAIT_S) -> di
 
 
 def _fg_job_record(h: dict, seq: int) -> dict:
-    return {
+    """The job.json record of a step's tracer (job['fg_tracer']). Stopping the live handle `h` marks this record
+    `settled`, so a later step does not stop it again."""
+    rec = {
         "seq": seq,
         "run_id": h["run_id"],
         "path": h["path"],
         "pid": h.get("pid"),
+        "created": h.get("created"),
         "detached_worker": bool(h.get("detached_worker")),
         "stop_file": h.get("stop_file"),
         "started": bool(h.get("started")),
         "reason": h.get("reason"),
-        "visible_mode": bool(h.get("visible_mode")),
     }
+    h["_job_record"] = rec
+    return rec
 
 
 def _saved_fg_handle(job: dict) -> dict | None:
@@ -2084,12 +2160,12 @@ def _saved_fg_handle(job: dict) -> dict | None:
     return None
 
 
-def _attach_fg(target: dict | None, fg: dict, visible_mode: bool = False) -> None:
+def _attach_fg(target: dict | None, fg: dict) -> None:
+    """A violation already recorded on `target` (the job) is never cleared by a later trace."""
     if isinstance(target, dict):
         target["foreground_invariant"] = fg
-        target["foreground_invariant_violated"] = bool(fg.get("violated"))
-        if visible_mode:
-            target["visible_mode"] = True
+        target["foreground_invariant_violated"] = bool(fg.get("violated")) or \
+            bool(target.get("foreground_invariant_violated"))
 
 
 def _persist_fg_on_result(job_dir: Path, res: dict | None) -> None:
@@ -2106,20 +2182,17 @@ def _enforce_fg_invariant(
     fg: dict,
     *,
     a=None,
-    visible_mode: bool = False,
     highlights: list[str] | None = None,
     status: str | None = None,
 ) -> None:
     """Merge `fg` onto `res` (and relay/result.json if present) and `job`, failing closed with exit 2 on
-    FOREGROUND_INVARIANT_VIOLATED or FOREGROUND_UNMEASURED (outside sandbox / visible mode)."""
+    FOREGROUND_INVARIANT_VIOLATED or FOREGROUND_UNMEASURED (outside the test sandbox on Windows). A violation
+    recorded on the job stays recorded."""
     violated = bool(fg.get("violated"))
-    _attach_fg(res, fg, visible_mode=visible_mode)
+    _attach_fg(res, fg)
     _persist_fg_on_result(job_dir, res)
-    job["foreground_invariant"] = fg
-    job["foreground_invariant_violated"] = violated
+    _attach_fg(job, fg)
     extra: dict = {"foreground_invariant": fg, "foreground_invariant_violated": violated}
-    if visible_mode:
-        extra["visible_mode"] = True
     driver_code = res.get("code") if isinstance(res, dict) and res.get("status") == "error" else None
     if violated:
         if driver_code:
@@ -2136,7 +2209,7 @@ def _enforce_fg_invariant(
             hint="nothing from this step is used; report it (R6), do not retry until the cause is known",
             **extra,
         )
-    if not fg.get("measured") and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
+    if not fg.get("measured") and not _fg_unmeasured_allowed(a):
         if driver_code:
             extra["driver_code"] = driver_code
         reason = fg.get("reason") or "unknown"
@@ -2149,9 +2222,51 @@ def _enforce_fg_invariant(
             2,
             highlights=highlights,
             status=status,
-            hint="ensure fg_tracer.py can run on the default desktop (or pass --show for explicit visible debug mode)",
+            hint="ensure `python -I scripts/fg_tracer.py` can start on the default desktop (Windows, %LOCALAPPDATA% "
+                 "set) and write <job>/relay/foreground.jsonl; job steps have no visible-mode exemption",
             **extra,
         )
+
+
+def _settle_previous_fg_tracer(job_dir: Path, job: dict, a=None, *, status: str | None = None) -> dict | None:
+    """Before a job step starts its own tracer: stop the tracer recorded in job['fg_tracer'], whatever
+    its seq - stop file, wait, then a verified kill - so no orphan or duplicate tracer keeps running. Its trace is
+    enforced when it belongs to the job's current seq (that step never got to merge it: a violation or, outside the
+    sandbox, an unmeasured trace fails the job here exactly as it would have at the end of that step); otherwise it
+    is recorded on the job (`foreground_invariant_previous`, a violation is never cleared)."""
+    rec = job.get("fg_tracer")
+    if not isinstance(rec, dict) or rec.get("settled") or not rec.get("run_id") or not rec.get("path"):
+        return None
+    current = rec.get("seq") == job.get("seq")
+    fg = stop_fg_tracer(rec)
+    rec["settled"] = True
+    if current:
+        _enforce_fg_invariant(job_dir, job, {}, fg, a=a, status=status)
+    else:
+        job["foreground_invariant_previous"] = fg
+        if fg.get("violated"):
+            job["foreground_invariant_violated"] = True
+    save_job(job_dir, job)
+    return fg
+
+
+def _start_step_fg_tracer(a, job_dir: Path, job: dict, relay_dir: Path, run_id: str, max_s: float, *,
+                          seq: int, detached_worker: bool, status: str | None = None) -> dict:
+    """The one start path of every job step (plan, edit, approve, collect, auto): start fg_tracer.py and, outside
+    the sandbox on Windows, fail closed with FOREGROUND_UNMEASURED before the relay runs when the tracer process
+    could not be started or wrote no `start` record within FG_START_WAIT_S (it is stopped / killed first)."""
+    h = start_fg_tracer(
+        job_dir, relay_dir, run_id, max_s, seq=seq, detached_worker=detached_worker,
+        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
+        popen=getattr(a, "_fg_popen", None),
+    )
+    if (h.get("proc") is None or not h.get("started")) and not _fg_unmeasured_allowed(a):
+        fg = stop_fg_tracer(h)
+        if fg.get("measured"):
+            fg = dict(fg, measured=False, reason="no_start_record")
+        _enforce_fg_invariant(job_dir, job, {}, fg, a=a, status=status)
+        die("R6 foreground tracer did not start", 2, code="FOREGROUND_UNMEASURED")   # not reached: enforce exits
+    return h
 
 
 # --------------------------------------------------------------------------- agy-delegate invocation
@@ -2257,7 +2372,6 @@ def stream_progress_and_finalize(
     poll_interval: float = 0.25,
     fg_handle: dict | None = None,
     a=None,
-    visible_mode: bool = False,
 ) -> int:
     relay_dir = job_dir / "relay"
     progress_file = relay_dir / "progress.jsonl"
@@ -2328,13 +2442,12 @@ def stream_progress_and_finalize(
                     fg_dead = stop_fg_tracer(eff_handle) if eff_handle is not None else None
                     if fg_dead is not None and fg_dead.get("violated"):
                         _enforce_fg_invariant(job_dir, job, {"status": "error", "code": "WORKER_DIED"},
-                                              fg_dead, a=a, visible_mode=visible_mode, highlights=highlights)
+                                              fg_dead, a=a, highlights=highlights)
                     job["status"] = "error"
                     job["error_code"] = "WORKER_DIED"
                     job["progress_highlights"] = highlights
                     if fg_dead is not None:
-                        job["foreground_invariant"] = fg_dead
-                        job["foreground_invariant_violated"] = bool(fg_dead.get("violated"))
+                        _attach_fg(job, fg_dead)
                     adopt_pinned_conversation(job_dir, job)   # auto: keep the new chat's conversation for a later collect
                     save_job(job_dir, job)
                     die(
@@ -2350,7 +2463,7 @@ def stream_progress_and_finalize(
 
     return finalize_completed_report(
         job_dir, job, res, out_path, highlights,
-        fg_handle=fg_handle, a=a, visible_mode=visible_mode,
+        fg_handle=fg_handle, a=a,
     )
 
 
@@ -2369,7 +2482,6 @@ def write_output_meta(
     report_title: str = "",
     report_warnings: list[str] | None = None,
     fg: dict | None = None,
-    visible_mode: bool = False,
 ) -> Path:
     meta_path = Path(str(out_path) + ".meta.json")
     meta = {
@@ -2399,7 +2511,7 @@ def write_output_meta(
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     }
     if fg is not None:
-        _attach_fg(meta, fg, visible_mode=visible_mode)
+        _attach_fg(meta, fg)
     write_json_atomic(meta_path, meta)
     return meta_path
 
@@ -2413,7 +2525,6 @@ def finalize_completed_report(
     fg: dict | None = None,
     fg_handle: dict | None = None,
     a=None,
-    visible_mode: bool = False,
 ) -> int:
     if highlights is None:
         highlights = list(job.get("progress_highlights") or [])
@@ -2421,15 +2532,13 @@ def finalize_completed_report(
     if fg is None:
         eff_handle = fg_handle if fg_handle is not None else _saved_fg_handle(job)
         if eff_handle is not None:
-            visible_mode = bool(visible_mode or eff_handle.get("visible_mode"))
-            fg = stop_fg_tracer(eff_handle)
+            fg = stop_fg_tracer(eff_handle)   # a legacy record's `visible_mode` excuses nothing
         else:
-            reason = ("visible_mode" if visible_mode else
-                      "sandbox" if _in_test_sandbox(a) else
+            reason = ("sandbox" if _in_test_sandbox(a) else
                       "platform" if not _is_windows_env(a) else "no_tracer")
             fg = {"measured": False, "reason": reason, "violated": False}
 
-    _enforce_fg_invariant(job_dir, job, res, fg, a=a, visible_mode=visible_mode, highlights=highlights)
+    _enforce_fg_invariant(job_dir, job, res, fg, a=a, highlights=highlights)
 
     if res.get("status") != "completed":
         code = res.get("code") or "RESEARCH_FAILED"
@@ -2484,7 +2593,6 @@ def finalize_completed_report(
         report_title=report_title,
         report_warnings=report_warnings,
         fg=fg,
-        visible_mode=visible_mode,
     )
 
     job.update({
@@ -2505,7 +2613,7 @@ def finalize_completed_report(
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     })
-    _attach_fg(job, fg, visible_mode=visible_mode)
+    _attach_fg(job, fg)
     for stale in ("error_code", "error_message", "rejected_files"):   # earlier refusals stay in job["rejections"]
         job.pop(stale, None)
     save_job(job_dir, job)
@@ -2530,7 +2638,7 @@ def finalize_completed_report(
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
         "gemini_thinking": job.get("gemini_thinking", DEFAULT_GEMINI_THINKING),
     }
-    _attach_fg(summary, fg, visible_mode=visible_mode)
+    _attach_fg(summary, fg)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
@@ -2544,6 +2652,7 @@ def cmd_plan(a) -> int:
     enforce_pre_plan_gate(job_dir, strict_xml=bool(getattr(a, "strict_xml", False)))
     job = load_job(job_dir)
     _sync_job_model_settings(job, a)
+    _settle_previous_fg_tracer(job_dir, job, a)
 
     seq = int(job.get("seq") or 0) + 1
     job["seq"] = seq
@@ -2557,7 +2666,6 @@ def cmd_plan(a) -> int:
 
     dr_skill_dir = resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None))
     eff_deadline = resolve_effective_deadline(getattr(a, "deadline", None), job["gemini_model"])
-    visible_mode = bool(getattr(a, "show", False))
     req = {
         "relay_version": RELAY_VERSION,
         "step": "plan",
@@ -2572,20 +2680,11 @@ def cmd_plan(a) -> int:
             "GEMINI_DR_THINKING": job["gemini_thinking"],
         },
     }
-    if visible_mode:
-        req["show"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"plan_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    fg_handle = start_fg_tracer(
-        job_dir, relay_dir, run_id, 2 * eff_deadline + 60,
-        detached_worker=False, visible_mode=visible_mode,
-        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
-        popen=getattr(a, "_fg_popen", None),
-    )
-    if fg_handle.get("proc") is None and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
-        _enforce_fg_invariant(job_dir, job, {}, stop_fg_tracer(fg_handle), a=a, visible_mode=visible_mode, status="error")
-
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * eff_deadline + 60,
+                                      seq=seq, detached_worker=False, status="error")
     try:
         rc, agy_summary, dr_res = invoke_agy_relay(
             job_dir, "plan", seq, getattr(a, "dr_skill_dir", None),
@@ -2596,7 +2695,7 @@ def cmd_plan(a) -> int:
     if agy_summary.get("confinement"):
         job["last_confinement"] = agy_summary["confinement"]
 
-    _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, visible_mode=visible_mode, status="error")
+    _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, status="error")
 
     if not dr_res:
         job["status"] = "error"
@@ -2636,7 +2735,7 @@ def cmd_plan(a) -> int:
         "plan_iterations": iteration,
         "latest_plan_file": str(plan_file),
     })
-    _attach_fg(job, fg, visible_mode=visible_mode)
+    _attach_fg(job, fg)
     save_job(job_dir, job)
 
     out = {
@@ -2650,7 +2749,7 @@ def cmd_plan(a) -> int:
         "plan_file": str(plan_file),
         "plan": plan_text,
     }
-    _attach_fg(out, fg, visible_mode=visible_mode)
+    _attach_fg(out, fg)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
@@ -2671,6 +2770,7 @@ def cmd_edit(a) -> int:
     feedback_text = validate_edit_feedback(feedback_raw, allow_questions=bool(getattr(a, "allow_questions", False)))
     seq = int(job.get("seq") or 0) + 1
     iteration = int(job.get("plan_iterations") or 1) + 1
+    _settle_previous_fg_tracer(job_dir, job, a, status=job.get("status"))
     feedback_path = job_dir / f"feedback_{iteration}.md"
     write_text_atomic(feedback_path, feedback_text + "\n")
 
@@ -2684,7 +2784,6 @@ def cmd_edit(a) -> int:
 
     dr_skill_dir = resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None))
     eff_deadline = resolve_effective_deadline(getattr(a, "deadline", None), job["gemini_model"])
-    visible_mode = bool(getattr(a, "show", False))
     req = {
         "relay_version": RELAY_VERSION,
         "step": "edit",
@@ -2700,21 +2799,12 @@ def cmd_edit(a) -> int:
             "GEMINI_DR_THINKING": job["gemini_thinking"],
         },
     }
-    if visible_mode:
-        req["show"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     plan_status = job.get("status")
     run_id = f"edit_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    fg_handle = start_fg_tracer(
-        job_dir, relay_dir, run_id, 2 * eff_deadline + 60,
-        detached_worker=False, visible_mode=visible_mode,
-        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
-        popen=getattr(a, "_fg_popen", None),
-    )
-    if fg_handle.get("proc") is None and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
-        _enforce_fg_invariant(job_dir, job, {}, stop_fg_tracer(fg_handle), a=a, visible_mode=visible_mode, status=plan_status)
-
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * eff_deadline + 60,
+                                      seq=seq, detached_worker=False, status=plan_status)
     try:
         rc, agy_summary, dr_res = invoke_agy_relay(
             job_dir, "edit", seq, getattr(a, "dr_skill_dir", None),
@@ -2725,7 +2815,7 @@ def cmd_edit(a) -> int:
     if agy_summary.get("confinement"):
         job["last_confinement"] = agy_summary["confinement"]
 
-    _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, visible_mode=visible_mode, status="error")
+    _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, status="error")
 
     if not dr_res:
         job["status"] = "error"
@@ -2764,7 +2854,7 @@ def cmd_edit(a) -> int:
         "plan_iterations": iteration,
         "latest_plan_file": str(plan_file),
     })
-    _attach_fg(job, fg, visible_mode=visible_mode)
+    _attach_fg(job, fg)
     save_job(job_dir, job)
 
     out = {
@@ -2778,7 +2868,7 @@ def cmd_edit(a) -> int:
         "plan_file": str(plan_file),
         "plan": plan_text,
     }
-    _attach_fg(out, fg, visible_mode=visible_mode)
+    _attach_fg(out, fg)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
@@ -2789,6 +2879,7 @@ def cmd_approve(a) -> int:
     clean_reason = enforce_approval_gate(job_dir, job, a.reason)
     _sync_job_model_settings(job, a)
     resume_url = require_conversation_url(job, "approve")
+    _settle_previous_fg_tracer(job_dir, job, a, status=job.get("status"))
 
     seq = int(job.get("seq") or 0) + 1
     out_path = Path(a.out).expanduser().resolve() if getattr(a, "out", None) else Path(job.get("out_path") or (job_dir / "report.md")).resolve()
@@ -2809,7 +2900,6 @@ def cmd_approve(a) -> int:
             f.unlink()
 
     dr_skill_dir = resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None))
-    visible_mode = bool(getattr(a, "show", False))
     req = {
         "relay_version": RELAY_VERSION,
         "step": "approve",
@@ -2828,22 +2918,12 @@ def cmd_approve(a) -> int:
             "GEMINI_DR_THINKING": job["gemini_thinking"],
         },
     }
-    if visible_mode:
-        req["show"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"approve_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    fg_handle = start_fg_tracer(
-        job_dir, relay_dir, run_id, timeout_sec + 600,
-        detached_worker=True, visible_mode=visible_mode,
-        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
-        popen=getattr(a, "_fg_popen", None),
-    )
-    if fg_handle.get("proc") is None and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
-        _enforce_fg_invariant(
-            job_dir, job, {}, stop_fg_tracer(fg_handle), a=a, visible_mode=visible_mode,
-            status=job.get("plan_status_before_approve") or "error",
-        )
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, timeout_sec + 600, seq=seq,
+                                      detached_worker=True,
+                                      status=job.get("plan_status_before_approve") or "error")
     job["fg_tracer"] = _fg_job_record(fg_handle, seq)
     save_job(job_dir, job)
 
@@ -2863,7 +2943,7 @@ def cmd_approve(a) -> int:
 
     if res_now and res_now.get("status") == "error":
         fg = stop_fg_tracer(fg_handle)
-        _enforce_fg_invariant(job_dir, job, res_now, fg, a=a, visible_mode=visible_mode)
+        _enforce_fg_invariant(job_dir, job, res_now, fg, a=a)
         code = res_now.get("code") or "APPROVE_FAILED"
         msg = res_now.get("message") or "approve step failed"
         fail_job(job_dir, job, res_now, code, msg, int(res_now.get("exit_code") or 2),
@@ -2888,15 +2968,13 @@ def cmd_approve(a) -> int:
             "fg_run_id": run_id,
             "message": "Detached Deep Research worker started; run `status` or `collect` to monitor/fetch.",
         }
-        if visible_mode:
-            out["visible_mode"] = True
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
     poll_interval = float(os.environ.get("AGY_DR_POLL_INTERVAL") or getattr(a, "poll_interval", 0.25) or 0.25)
     return stream_progress_and_finalize(
         job_dir, job, out_path, timeout_sec=timeout_sec, poll_interval=poll_interval,
-        fg_handle=fg_handle, a=a, visible_mode=visible_mode,
+        fg_handle=fg_handle, a=a,
     )
 
 
@@ -3051,7 +3129,6 @@ def cmd_collect(a) -> int:
     out_path = Path(a.out).expanduser().resolve() if getattr(a, "out", None) else Path(job.get("out_path") or (job_dir / "report.md")).resolve()
     timeout_sec = resolve_effective_timeout(getattr(a, "timeout", None), job.get("gemini_model", DEFAULT_GEMINI_MODEL))
     poll_interval = float(os.environ.get("AGY_DR_POLL_INTERVAL") or getattr(a, "poll_interval", 0.25) or 0.25)
-    visible_mode = bool(getattr(a, "show", False))
 
     relay_dir = job_dir / "relay"
     result_file = relay_dir / "result.json"
@@ -3079,13 +3156,12 @@ def cmd_collect(a) -> int:
     res_now = read_json_safe(result_file)
     started = read_json_safe(started_file) or {}
     pid = started.get("worker_pid") or started.get("pid") or job.get("worker_pid")
-    saved_fg = _saved_fg_handle(job)
-    saved_visible = bool(visible_mode or (saved_fg or {}).get("visible_mode"))
+    saved_fg = _saved_fg_handle(job)   # a legacy record's `visible_mode` excuses nothing
 
     # Case 0: the detached approve worker of this sequence was refused before it clicked anything: report it and
     # put the plan back up for approval (a fresh collect would only find the unstarted plan card)
     if res_now and res_now.get("status") == "error" and res_now.get("seq") == job.get("seq") and approve_clicked_nothing(res_now):
-        return finalize_completed_report(job_dir, job, res_now, out_path, fg_handle=saved_fg, a=a, visible_mode=saved_visible)
+        return finalize_completed_report(job_dir, job, res_now, out_path, fg_handle=saved_fg, a=a)
 
     # Case 1: Current sequence already produced a completed result.json on disk
     if res_now and res_now.get("status") == "completed" and res_now.get("seq") == job.get("seq"):
@@ -3100,7 +3176,7 @@ def cmd_collect(a) -> int:
                     if fmt not in highlights:
                         highlights.append(fmt)
         return finalize_completed_report(job_dir, job, res_now, out_path, highlights,
-                                         fg_handle=saved_fg, a=a, visible_mode=saved_visible)
+                                         fg_handle=saved_fg, a=a)
 
     # Case 2: Detached worker is still alive
     if pid and pid_alive(pid):
@@ -3117,13 +3193,16 @@ def cmd_collect(a) -> int:
             return 0
         return stream_progress_and_finalize(
             job_dir, job, out_path, timeout_sec=timeout_sec, poll_interval=poll_interval,
-            fg_handle=saved_fg, a=a, visible_mode=saved_visible,
+            fg_handle=saved_fg, a=a,
         )
 
     # Case 3: Worker is not running and no completed result is on disk -> run a 'collect' relay step via agy
     if adopt_pinned_conversation(job_dir, job):   # e.g. an auto run that timed out or died after binding its new chat
         save_job(job_dir, job)
     resume_url = require_conversation_url(job, "collect")
+    # the saved tracer of this seq (e.g. an `approve --no-wait` whose worker died) is stopped and enforced before a
+    # new collect relay and tracer overwrite job["fg_tracer"]: its violation fails the job as at the end of its step
+    _settle_previous_fg_tracer(job_dir, job, a)
     seq = int(job.get("seq") or 0) + 1
     job["seq"] = seq
     job["out_path"] = str(out_path)
@@ -3153,19 +3232,11 @@ def cmd_collect(a) -> int:
     }
     if job.get("approval_reason"):
         req["allow_probe_error"] = False
-    if visible_mode:
-        req["show"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"collect_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    fg_handle = start_fg_tracer(
-        job_dir, relay_dir, run_id, timeout_sec + 600,
-        detached_worker=is_detach, visible_mode=visible_mode,
-        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
-        popen=getattr(a, "_fg_popen", None),
-    )
-    if fg_handle.get("proc") is None and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
-        _enforce_fg_invariant(job_dir, job, {}, stop_fg_tracer(fg_handle), a=a, visible_mode=visible_mode)
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, timeout_sec + 600, seq=seq,
+                                      detached_worker=is_detach)
     job["fg_tracer"] = _fg_job_record(fg_handle, seq)
     save_job(job_dir, job)
 
@@ -3184,20 +3255,18 @@ def cmd_collect(a) -> int:
         if res_after and res_after.get("status") == "started":
             if getattr(a, "no_wait", False):
                 res_after = dict(res_after, fg_run_id=run_id)
-                if visible_mode:
-                    res_after["visible_mode"] = True
                 print(json.dumps(res_after, ensure_ascii=False, indent=2))
                 return 0
             return stream_progress_and_finalize(
                 job_dir, job, out_path, timeout_sec=timeout_sec, poll_interval=poll_interval,
-                fg_handle=fg_handle, a=a, visible_mode=visible_mode,
+                fg_handle=fg_handle, a=a,
             )
         fg = stop_fg_tracer(fg_handle)
         if not res_after:
-            _enforce_fg_invariant(job_dir, job, {}, fg, a=a, visible_mode=visible_mode)
+            _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
             die("relay/result.json was not produced during collect step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
                 foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
-        return finalize_completed_report(job_dir, job, res_after, out_path, fg=fg, a=a, visible_mode=visible_mode)
+        return finalize_completed_report(job_dir, job, res_after, out_path, fg=fg, a=a)
 
     try:
         rc, agy_summary, dr_res = invoke_agy_relay(
@@ -3211,7 +3280,7 @@ def cmd_collect(a) -> int:
 
     res_after = read_json_safe(result_file) or dr_res
     if not res_after:
-        _enforce_fg_invariant(job_dir, job, {}, fg, a=a, visible_mode=visible_mode)
+        _enforce_fg_invariant(job_dir, job, {}, fg, a=a)
         die("relay/result.json was not produced during collect step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
             foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
@@ -3221,10 +3290,10 @@ def cmd_collect(a) -> int:
             return 0
         return stream_progress_and_finalize(
             job_dir, job, out_path, timeout_sec=timeout_sec, poll_interval=poll_interval,
-            fg_handle=fg_handle, a=a, visible_mode=visible_mode,
+            fg_handle=fg_handle, a=a,
         )
 
-    return finalize_completed_report(job_dir, job, res_after, out_path, fg=fg, a=a, visible_mode=visible_mode)
+    return finalize_completed_report(job_dir, job, res_after, out_path, fg=fg, a=a)
 
 
 def run_cmd_init(a) -> int:
@@ -3296,8 +3365,30 @@ def cmd_compose_prompt(a) -> int:
     return 0
 
 
+def _stop_prior_generation_fg_tracer(a) -> dict | None:
+    """auto on a re-used job dir: stop the tracer the earlier generation recorded in its job.json (before init
+    sets its relay dir aside) so it neither keeps running nor duplicates this run's tracer."""
+    if not getattr(a, "job", None):
+        return None
+    try:
+        job_dir = resolve_job_dir(a.job, must_exist=False)
+    except SystemExit:
+        return None
+    old = read_json_safe(job_dir / "job.json") if job_dir.is_dir() else None
+    rec = old.get("fg_tracer") if isinstance(old, dict) else None
+    if not isinstance(rec, dict) or rec.get("settled") or not rec.get("run_id") or not rec.get("path"):
+        return None
+    return stop_fg_tracer(rec)
+
+
 def run_cmd_auto(a) -> int:
+    prior_fg = _stop_prior_generation_fg_tracer(a)
     job_id, job_dir, job = _init_job_internal(a)
+    if prior_fg is not None:   # recorded on the new generation; a violation is never cleared
+        job["foreground_invariant_previous"] = prior_fg
+        if prior_fg.get("violated"):
+            job["foreground_invariant_violated"] = True
+        save_job(job_dir, job)
     if str(job.get("gemini_model", "")).lower() == "argon":
         log(
             "WARNING: Running `auto` mode with Gemini 4 Argon (`--gemini-model argon`) consumes ~35% of AI Pro usage "
@@ -3324,7 +3415,6 @@ def run_cmd_auto(a) -> int:
         with contextlib.suppress(OSError):
             stale.unlink()
     dr_skill_dir = resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None))
-    visible_mode = bool(getattr(a, "show", False))
     req = {
         "relay_version": RELAY_VERSION,
         "step": "auto",
@@ -3341,19 +3431,12 @@ def run_cmd_auto(a) -> int:
             "GEMINI_DR_THINKING": job["gemini_thinking"],
         },
     }
-    if visible_mode:
-        req["show"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"auto_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    fg_handle = start_fg_tracer(
-        job_dir, relay_dir, run_id, timeout_sec + 600,
-        detached_worker=True, visible_mode=visible_mode,
-        platform=getattr(a, "_platform", None), sandbox=getattr(a, "_sandbox", None),
-        popen=getattr(a, "_fg_popen", None),
-    )
-    if fg_handle.get("proc") is None and not _fg_unmeasured_allowed(a, visible_mode=visible_mode):
-        _enforce_fg_invariant(job_dir, job, {}, stop_fg_tracer(fg_handle), a=a, visible_mode=visible_mode, status="error")
+    # auto runs the plan wait and the research in one detached worker: max_s = 2 * (timeout + 420) + 600
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * (timeout_sec + 420) + 600, seq=seq,
+                                      detached_worker=True, status="error")
     job["fg_tracer"] = _fg_job_record(fg_handle, seq)
     save_job(job_dir, job)
 
@@ -3375,7 +3458,7 @@ def run_cmd_auto(a) -> int:
 
     if res_now and res_now.get("status") == "error":
         fg = stop_fg_tracer(fg_handle)
-        _enforce_fg_invariant(job_dir, job, res_now, fg, a=a, visible_mode=visible_mode)
+        _enforce_fg_invariant(job_dir, job, res_now, fg, a=a)
         code = res_now.get("code") or "AUTO_FAILED"
         msg = res_now.get("message") or "auto step failed"
         fail_job(job_dir, job, res_now, code, msg, int(res_now.get("exit_code") or 2),
@@ -3398,15 +3481,13 @@ def run_cmd_auto(a) -> int:
             "out_path": str(out_path),
             "fg_run_id": run_id,
         }
-        if visible_mode:
-            out["visible_mode"] = True
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
     poll_interval = float(os.environ.get("AGY_DR_POLL_INTERVAL") or getattr(a, "poll_interval", 0.25) or 0.25)
     return stream_progress_and_finalize(
         job_dir, job, out_path, timeout_sec=timeout_sec, poll_interval=poll_interval,
-        fg_handle=fg_handle, a=a, visible_mode=visible_mode,
+        fg_handle=fg_handle, a=a,
     )
 
 
@@ -3481,7 +3562,6 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--deadline", type=int, default=None, help="plan timeout in seconds (default: 960, or 1200 for Argon)")
     pl.add_argument("--strict-xml", action="store_true", help="require all 5 XML blocks in prompt.md before running plan")
     pl.add_argument("--dr-skill-dir", help="override local-gemini-deep-research skill directory")
-    pl.add_argument("--show", action="store_true", help="show Gemini desktop app window")
 
     ed = sub.add_parser("edit", help="modify existing research plan with feedback")
     ed.add_argument("--job", "--job-dir", "-j", dest="job", required=True, help="job ID or directory path")
@@ -3490,7 +3570,6 @@ def build_parser() -> argparse.ArgumentParser:
     ed.add_argument("--allow-questions", action="store_true", help="bypass interrogative feedback check")
     ed.add_argument("--deadline", type=int, default=None, help="edit timeout in seconds (default: 960, or 1200 for Argon)")
     ed.add_argument("--dr-skill-dir", help="override local-gemini-deep-research skill directory")
-    ed.add_argument("--show", action="store_true", help="show Gemini desktop app window")
 
     ap = sub.add_parser("approve", help="verify Plan Approval Gate, start detached research, stream progress, and collect report")
     ap.add_argument("--job", "--job-dir", "-j", dest="job", required=True, help="job ID or directory path")
@@ -3500,7 +3579,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=None, help="research timeout in seconds (default: 1200, or 1800 for Argon)")
     ap.add_argument("--poll-interval", type=float, default=0.25, help="progress poll interval in seconds")
     ap.add_argument("--dr-skill-dir", help="override local-gemini-deep-research skill directory")
-    ap.add_argument("--show", action="store_true", help="show Gemini desktop app window")
 
     au = sub.add_parser("auto", help="unattended end-to-end execution (init + auto step + stream + report gate)")
     au.add_argument("--job", "--job-dir", "-j", dest="job", help="optional job ID or directory path")
@@ -3515,7 +3593,6 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--timeout", type=int, default=None, help="research timeout in seconds (default: 1200, or 1800 for Argon)")
     au.add_argument("--poll-interval", type=float, default=0.25, help="progress poll interval in seconds")
     au.add_argument("--dr-skill-dir", help="override local-gemini-deep-research skill directory")
-    au.add_argument("--show", action="store_true", help="show Gemini desktop app window")
     _add_prompt_composer_options(au)
 
     ss = sub.add_parser("status", help="check job status, detached worker PID liveness, and latest progress")
@@ -3531,7 +3608,6 @@ def build_parser() -> argparse.ArgumentParser:
     co.add_argument("--timeout", type=int, default=None, help="collect timeout in seconds (default: 1200, or 1800 for Argon)")
     co.add_argument("--poll-interval", type=float, default=0.25, help="progress poll interval in seconds")
     co.add_argument("--dr-skill-dir", help="override local-gemini-deep-research skill directory")
-    co.add_argument("--show", action="store_true", help="show Gemini desktop app window")
 
     for sp in (cp, ini, pl, ed, ap, au, co):
         _add_model_options(sp)
