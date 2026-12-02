@@ -6,21 +6,28 @@ Stdlib only; imports on any OS; never prints, never starts processes.
 Rules (spec section 11, Task 8 rulings):
 - Binding: a step only touches the document whose URL equals the expected one
   exactly (CONVERSATION_MISMATCH otherwise, also if the URL changes mid-step).
+- Surfaces (spec 11/12, X2-A-8): at the fresh chat, at every bind and in every poll (_Poll, the research wait's
+  reader) every document of our window must match `surfaces_allowed` (re.search, the patterns' own anchors), else
+  UNEXPECTED_SURFACE {reason: document} (the URL is never put in the details).
+- new_chat (X2-A-9): only a match inside a navigation landmark (the sidebar) whose href/Value, when present, is on
+  https://gemini.google.com is invoked; a link named like it in the conversation body never is.
 - An `optional` locator's absence counts as a state only when a positive anchor
   (`prompt_input`, or `tools` for the Deep Research button) resolved in the same
   snapshot; otherwise the snapshot proves nothing.
 - Plan cards are the outermost `plan_card`-prefixed turns holding a `plan_start`
   button. The newest card is the last one in document order; it is accepted
   only when its start button is enabled and the card count grew past
-  `prev_cards` by exactly one (`prev_cards` is only this internal start-holding baseline). The count reported
-  everywhere else (plan/edit result `cards`, probe `plan_cards`, approve `expect_cards` and ApproveResult.cards) is
+  `prev_cards` by exactly one (`prev_cards` is only this internal start-holding baseline; the edit identifies the
+  revised card by turn id instead: a start-holding turn that was no plan-control turn before, X2-A-1). The count
+  reported everywhere else (plan/edit result `cards`, probe `plan_cards`, approve `expect_cards` and ApproveResult.cards) is
   the number of PLAN-CONTROL turns: outermost plan-card turns holding any plan control (plan_start, plan_edit,
   plan_cancel_countdown, plan_retry_without_dr), also one without a start (`_control_turns`). Its countdown is cancelled the moment it is seen
   (`취소`), then verified for `cancel_verify_s`: start still enabled, no
   `stop_response`, and at the end no `취소` left in the card. If that fails (or
   there is no usable `취소`), `plan_edit` is the second stop: Gemini's canned
   turn (a NEW non-card turn, which shows `stop_response` while generating) is
-  waited out for `turn_timeout_s`, then the same verification runs again.
+  waited out for `turn_timeout_s`, then the same verification runs again; the fallback counts only when that canned
+  turn was seen finished (X2-A-2), else COUNTDOWN_NOT_CANCELLED.
   Research progress (no enabled start in the card + `stop_response`) is stopped
   and reported as UNREVIEWED_START; a card first seen with its start disabled
   counts as a fired countdown. Any other failed check is
@@ -37,9 +44,13 @@ Rules (spec section 11, Task 8 rulings):
   Programming errors propagate.
 - Polling interval = max(cfg.poll_min_s, 2 x duration of the last snapshot).
 - Every StepError.details and every returned value has passed privacy.scrub.
+- edit_plan: refuses with ALREADY_STARTED (nothing invoked) when a research signal is present or a user-query turn
+  (automation id prefix `user-query-content`, the turn a research start posts) follows the newest plan-control turn;
+  acts only on that turn's plan_edit and only when its plan_start is present and enabled (X2-A-5, LocatorMiss else).
+- probe_conversation reads starts only with the positive anchor prompt_input (UI_LOCATOR_MISS else, X2-A-4).
 - approve (spec 11-9, 23): binds the job URL (with privacy allow-list check, else UNEXPECTED_SURFACE), refuses when
-  research already started (stop_response, a research status, the done phrase or a report control: ALREADY_STARTED,
-  never a second Invoke), when any turn follows the newest plan-control turn without such a signal (the edit
+  research already started (stop_response, a research status, the done phrase, a report control or a user-query turn
+  after the newest plan-control turn: ALREADY_STARTED, never a second Invoke), when any turn follows the newest plan-control turn without such a signal (the edit
   fallback's canned turn, an error turn: PLAN_CARD_STALE reason turn_after_card - a start through that turn is
   unmeasured, so never) and when the newest plan-control turn is not the newest card with an ENABLED plan_start, has
   a running countdown, or the plan-control turn count is not the reviewed one (PLAN_CARD_STALE). Then one Invoke of that start (no retry, `before_invoke` runs right before it) and a progress
@@ -102,8 +113,9 @@ Error codes (StepError.code; "started?" = may research have started):
     UNREVIEWED_START       research progress seen; stop_response invoked (details.stopped). started? YES
     COUNTDOWN_NOT_CANCELLED  cancel and edit fallback could not be verified; stop_response invoked first if
                            present (details.stop_invoked, act_errors). started? possible (not seen yet)
-    ALREADY_STARTED        approve: research already runs or ran in the bound conversation (details.signal);
-                           nothing invoked. started? YES (before this call)
+    ALREADY_STARTED        approve/edit_plan: research already runs or ran in the bound conversation (details.signal,
+                           `user_query_after_card` for a user turn after the newest card); nothing invoked.
+                           started? YES (before this call)
     PLAN_CARD_STALE        approve: a turn follows the newest plan-control turn with no research signal
                            (details.reason turn_after_card), the newest plan-control turn has no enabled plan_start,
                            has a running countdown, or the plan-control turn count differs from expect_cards (raised
@@ -118,10 +130,13 @@ Error codes (StepError.code; "started?" = may research have started):
     REPORT_EMPTY           extract_report: the completion combination no longer holds (details.reason not_complete),
                            no report panel / root (no_report_root) or nothing rendered (empty_markdown); nothing is
                            printed or written. started? YES (collect again later)
-    UNEXPECTED_SURFACE     approve/wait: privacy region_check failed or the allow-list is empty (unreadable surface);
-                           nothing invoked or refreshed. started? approve: no when raised by the first read (before
-                           the Invoke), possible when raised by a read after the Invoke (collect later, never approve
-                           again); wait: YES
+    UNEXPECTED_SURFACE     every step: a document outside `surfaces_allowed` is in our window (details.reason
+                           document); approve/wait also: privacy region_check failed or the allow-list is empty
+                           (unreadable surface). Nothing more is invoked or refreshed, except in the plan wait / edit:
+                           there the newest countdown is cancelled and a running response stopped first (best
+                           effort, details.stop_attempt). started? plan/edit: possible once the prompt/feedback was
+                           sent; approve: no when raised by the first read (before the Invoke), possible when raised
+                           by a read after the Invoke (collect later, never approve again); wait: YES (collect later)
 approve, after its single Invoke, can raise only: CONVERSATION_MISMATCH and UNEXPECTED_SURFACE (from the re-bound
 reads), a BackendError re-raised once cfg.backend_retries consecutive read failures are used up (also one raised by
 the report_panel scope lookup inside a read, which is not retried), GEMINI_ERROR_RESPONSE and RESEARCH_NOT_STARTED:
@@ -258,12 +273,39 @@ def _phrase_hit(text: str, phrases) -> bool:
     return False
 
 
-class _Poll:
-    """Snapshots one document; optionally insists that its URL stays `url`."""
+def _surface_ok(url: str, patterns) -> bool:
+    for p in patterns:
+        if p.startswith("re:"):
+            if re.search(p[3:], url):   # the patterns' own anchors (the top bar pattern is a prefix: never fullmatch)
+                return True
+        elif url == p:
+            return True
+    return False
 
-    def __init__(self, tree, locs: dict, cfg: StepConfig, doc_id: str, url: Optional[str] = None):
+
+def _check_surfaces(docs, locs: dict) -> None:
+    """Spec 12 (X2-A-8): every document of our window must match a `surfaces_allowed` pattern (the conversation, the
+    top bar, blob: frames); anything else (a crash-reporting dialog, the settings page, an empty URL) is
+    UNEXPECTED_SURFACE. Fails closed: no allow-list means nothing is allowed. The URL is never put in the details."""
+    patterns = locs.get("surfaces_allowed") or ()
+    for d in docs:
+        if not _surface_ok(d.value or "", patterns):
+            raise StepError("UNEXPECTED_SURFACE", {"reason": "document"})
+
+
+class _Poll:
+    """Snapshots one document; optionally insists that its URL stays `url`. Every snapshot also checks the window's
+    documents against `surfaces_allowed` (UNEXPECTED_SURFACE)."""
+
+    def __init__(self, tree, locs: dict, cfg: StepConfig, doc_id: str, url: Optional[str] = None,
+                 surfaces: bool = True):
         self.tree, self.locs, self.cfg, self.doc_id, self.url = tree, locs, cfg, doc_id, url
+        self.surfaces = surfaces
         self.last_s = 0.0
+
+    def unchecked(self) -> "_Poll":
+        """The same poll without the surface check: only for the best-effort stop after UNEXPECTED_SURFACE."""
+        return _Poll(self.tree, self.locs, self.cfg, self.doc_id, self.url, surfaces=False)
 
     def snap(self) -> LocatorContext:
         t0 = self.cfg.clock()
@@ -271,6 +313,8 @@ class _Poll:
             doc = self.tree.snapshot(self.doc_id)
         except KeyError:
             raise StepError("CONVERSATION_MISMATCH", {"reason": "document_gone", "expected": self.url or ""})
+        if self.surfaces:
+            _check_surfaces(self.tree.documents(), self.locs)
         self.last_s = max(0.0, self.cfg.clock() - t0)
         if self.url is not None and doc.value != self.url:
             raise StepError("CONVERSATION_MISMATCH",
@@ -339,6 +383,21 @@ def _control_turns(ctx: LocatorContext) -> List[Node]:
     return [t for t in _turns(ctx) if any(_find_in(t, ctx, k) for k in locators.PLAN_CONTROLS)]
 
 
+USER_QUERY_PREFIX = "user-query-content"   # automation id prefix of a user turn (the turn a research start posts)
+
+
+def _user_query_after(ctx: LocatorContext, card: Node) -> bool:
+    """Is there a user-query turn after `card` (document order, outside the card)?"""
+    seen = False
+    for n, anc in ctx.doc.walk():
+        if n.id == card.id or any(a.id == card.id for a in anc):
+            seen = True
+            continue
+        if seen and (n.automation_id or "").startswith(USER_QUERY_PREFIX):
+            return True
+    return False
+
+
 def _turn_by_id(ctx: LocatorContext, turn_id: str) -> Optional[Node]:
     return next((t for t in _turns(ctx) if t.id == turn_id), None)
 
@@ -374,17 +433,52 @@ def _conversation_docs(docs) -> List[Node]:
     return [d for d in docs if d.value == FRESH_URL or CONVERSATION_RE.match(d.value or "")]
 
 
-def bind_conversation(tree, url: str) -> Node:
-    """The single document whose URL equals `url` exactly.
+def bind_conversation(tree, url: str, locs: Optional[dict] = None) -> Node:
+    """The single document whose URL equals `url` exactly. With `locs`, every document of the window must also match
+    `surfaces_allowed` (UNEXPECTED_SURFACE, X2-A-8).
 
     WARNING: the returned Node is the whole document, sidebar (account, chat
     titles) included. Callers must never serialize or log it; only names of
     privacy.allowed_ids(doc) may be read out, and only through privacy.scrub.
     """
-    docs =[d for d in tree.documents() if d.value == url]
+    all_docs = tree.documents()
+    if locs is not None:
+        _check_surfaces(all_docs, locs)
+    docs = [d for d in all_docs if d.value == url]
     if len(docs) != 1:
         raise StepError("CONVERSATION_MISMATCH", {"expected": url, "found": len(docs)})
     return docs[0]
+
+
+def _in_navigation(anc) -> bool:
+    return any((a.role or "").strip().lower() == "navigation" for a in anc)
+
+
+def _gemini_target(n: Node) -> bool:
+    """Every URL the node carries (aria href, Value) is on https://gemini.google.com; none at all is fine (the
+    live-recorded new-chat link has neither)."""
+    for target in (str((n.aria or {}).get("href") or ""), n.value or ""):
+        if target and not locators._host_ok(Node(id=n.id, ct=n.ct, value=target), locators.HREF_HOST):
+            return False
+    return True
+
+
+def _new_chat_links(ctx: LocatorContext) -> List[Node]:
+    """`new_chat` matches inside a navigation landmark (the sidebar) whose href/Value, when present, is on the Gemini
+    host (X2-A-9): a Hyperlink named like it in the conversation body is never one."""
+    ids = {n.id for n in (_try(ctx, "new_chat") or [])}
+    return [n for n, anc in ctx.doc.walk() if n.id in ids and _in_navigation(anc) and _gemini_target(n)]
+
+
+def _new_chat_miss(ctx: LocatorContext) -> None:
+    """Raise the new_chat LocatorMiss: resolve()'s own (with hints) when nothing matches at all, else one saying that
+    no match is a sidebar link (its candidates are never listed: they may be Gemini text)."""
+    resolve("new_chat", ctx)
+    ent = ctx.locs["locators"]["new_chat"]
+    raise LocatorMiss(privacy.scrub({
+        "code": "UI_LOCATOR_MISS", "locator": "new_chat", "scope": ent["scope"], "expect": ent["expect"], "found": 0,
+        "candidates": [], "hint": "no new_chat link inside a navigation landmark (the sidebar) on the Gemini host",
+        "override_snippet": {"version": 1, "locators": {"new_chat": {"names": list(ent["names"])}}}}))
 
 
 def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
@@ -393,8 +487,9 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     WARNING: the returned Node includes the sidebar (account, chat titles);
     callers must never serialize or log it (use privacy.allowed_ids + scrub).
     """
-    docs =[d for d in tree.documents()
-            if d.value == FRESH_URL or CONVERSATION_RE.match(d.value or "")]
+    all_docs = tree.documents()
+    _check_surfaces(all_docs, locs)
+    docs = _conversation_docs(all_docs)
     if len(docs) != 1:
         raise StepError("CONVERSATION_MISMATCH", {"reason": "conversation_documents", "found": len(docs)})
     poll = _Poll(tree, locs, cfg, docs[0].id)
@@ -402,15 +497,14 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     if ctx.doc.value == FRESH_URL:
         return ctx.doc
     opened = False
-    links = _try(ctx, "new_chat")
+    links = _new_chat_links(ctx)   # sidebar links only (X2-A-9)
     if not links:
         side = _try(ctx, "sidebar_open")
         if not side:
-            resolve("new_chat", ctx)  # raises the miss with hints
+            _new_chat_miss(ctx)
         _act(tree, side[0], ("invoke", "expand"), "sidebar_open")
         opened = True
-        links = poll.until(cfg.ui_timeout_s, lambda c: _try(c, "new_chat"), "new_chat",
-                           lambda c: resolve("new_chat", c))
+        links = poll.until(cfg.ui_timeout_s, _new_chat_links, "new_chat", _new_chat_miss)
     link = next((n for n in links if "invoke" in n.patterns), links[0])
     _act(tree, link, ("invoke",), "new_chat")
     ctx = poll.until(cfg.ui_timeout_s, lambda c: c if c.doc.value == FRESH_URL else None, "fresh_chat")
@@ -501,7 +595,7 @@ def _pick(tree, poll: _Poll, cfg: StepConfig, wanted: str, aliases: dict, kind: 
 def select_mode(tree, locs: dict, cfg: StepConfig, wanted: str, thinking: Optional[str]) -> str:
     """Select the mode (and optionally the thinking level) by the names the menu
     shows at run time; returns the mode-button name afterwards."""
-    doc = bind_conversation(tree, FRESH_URL)
+    doc = bind_conversation(tree, FRESH_URL, locs)
     poll = _Poll(tree, locs, cfg, doc.id, FRESH_URL)
     _pick(tree, poll, cfg, wanted, locs.get("model_aliases", {}), "model")
     if thinking is not None:
@@ -522,7 +616,7 @@ def _wait_menu_item(poll: _Poll, cfg: StepConfig, key: str) -> List[Node]:
 
 
 def enable_deep_research(tree, locs: dict, cfg: StepConfig) -> None:
-    doc = bind_conversation(tree, FRESH_URL)
+    doc = bind_conversation(tree, FRESH_URL, locs)
     poll = _Poll(tree, locs, cfg, doc.id, FRESH_URL)
     ctx = poll.snap()
     tools = resolve("tools", ctx)[0]  # positive anchor for the dr_on absence
@@ -646,18 +740,25 @@ def _unreviewed(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, method:
 def _stop_on_failure(tree, poll: _Poll, cfg: StepConfig, exc: Exception) -> None:
     """Before a timeout, an unverified cancel or a LocatorMiss leaves the step: stop a
     running response (harmless if it was only Gemini's canned turn)."""
+    if isinstance(exc, StepError) and exc.code == "UNEXPECTED_SURFACE":
+        # the plan wait ends at once (fail closed), but never leaves its countdown running: best effort, cancel the
+        # newest countdown and stop a running response in our own conversation, reading it without the surface check
+        _stop_on_backend_error(tree, poll.unchecked(), cfg, exc)
+        exc.details["stop_attempt"] = exc.stop_attempt
+        return
     if isinstance(exc, StepError) and exc.code not in STOP_FIRST_CODES:
         return
     if isinstance(exc, BackendError):
         _stop_on_backend_error(tree, poll, cfg, exc)
         return
+    target = exc.payload if isinstance(exc, LocatorMiss) else exc.details
     try:
         res = _stop(tree, poll, cfg, poll.snap())
-    except StepError:
+    except (StepError, LocatorMiss) + BackendError as again:   # keep the original code; say the stop failed (X2-A-11)
+        target["stop_error"] = again.code if isinstance(again, StepError) else type(again).__name__
         return
     if res is None:
         return
-    target = exc.payload if isinstance(exc, LocatorMiss) else exc.details
     target["stop_invoked"], target["stopped"] = res
 
 
@@ -695,9 +796,14 @@ def _start_live(ctx: LocatorContext, turn_id: str) -> bool:
     return len(starts) == 1 and starts[0].enabled
 
 
-def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: int):
+def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: int,
+           prev_ids: Optional[frozenset] = None):
     cards = _cards(ctx)
-    new = cards[prev_cards:]
+    if prev_ids is None:
+        new = cards[prev_cards:]
+    else:   # the edit: a new card is one whose turn id was not a plan-control turn before (X2-A-1; never a count, an
+        # older card may lose its start in the very snapshot the revised card renders)
+        new = [(t, s) for t, s in cards if t.id not in prev_ids]
     if len(new) > 1:
         _cancel_all(tree, ctx, [t for t, _s in reversed(new)])
         after = poll.snap()
@@ -753,22 +859,23 @@ def _verify(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str) -> Tu
         cfg.sleep(poll.interval())
 
 
-def _wait_canned(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str) -> None:
-    """After plan_edit: wait (turn_timeout_s) for the canned turn to finish; the
-    verification that follows decides, so a timeout here just returns."""
+def _wait_canned(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str) -> bool:
+    """After plan_edit: wait (turn_timeout_s) for the canned turn to finish. True only when it was seen finished (a
+    non-card turn after the card, stop_response absent with its positive anchor); False on timeout, and the edit
+    fallback then does not count as a stop (X2-A-2: without the canned turn nothing shows the edit took effect)."""
     deadline = cfg.clock() + cfg.turn_timeout_s
     while True:
         c = poll.snap()
         if _card_state(c, turn_id) == "progress":
             _unreviewed(tree, poll, cfg, c, method)
         if _after_card_turns(c, turn_id) and _absent(c, "stop_response", "prompt_input") is True:
-            return
+            return True
         if cfg.clock() >= deadline:
-            return
+            return False
         cfg.sleep(poll.interval())
 
 
-def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int) -> dict:
+def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optional[frozenset] = None) -> dict:
     def timeout(c):
         turns = _turns(c)
         last = turns[-1] if turns else None
@@ -780,7 +887,7 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int) -> dict:
     holder = {}
 
     def watch(c):
-        turn = _watch(tree, poll, cfg, c, prev_cards)
+        turn = _watch(tree, poll, cfg, c, prev_cards, prev_ids)
         if turn is not None:
             holder["ctx"] = c
         return turn
@@ -801,8 +908,9 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int) -> dict:
         edit = _find_in(card, last, "plan_edit") if card is not None else []
         if edit and _try_act(tree, edit[0], ("invoke",), "plan_edit", errors):
             method = "edit_fallback"
-            _wait_canned(tree, poll, cfg, turn.id, method)
+            canned = _wait_canned(tree, poll, cfg, turn.id, method)
             ok, last = _verify(tree, poll, cfg, turn.id, method)
+            ok = ok and canned
         elif method is None:
             _verify(tree, poll, cfg, turn.id, "none")  # nothing could stop it: still watch for progress
     if not ok:
@@ -813,11 +921,14 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int) -> dict:
     return result
 
 
-def wait_plan_and_cancel(tree, locs: dict, cfg: StepConfig, url: str, prev_cards: int) -> dict:
-    doc = bind_conversation(tree, url)
+def wait_plan_and_cancel(tree, locs: dict, cfg: StepConfig, url: str, prev_cards: int,
+                         prev_ids: Optional[frozenset] = None) -> dict:
+    """`prev_ids` (the edit): ids of the plan-control turns before the feedback; a new card is a start-holding turn
+    not among them. Without it (the plan step) new cards are those past the first `prev_cards` start-holding turns."""
+    doc = bind_conversation(tree, url, locs)
     poll = _Poll(tree, locs, cfg, doc.id, url)
     try:
-        return _plan(tree, poll, cfg, prev_cards)
+        return _plan(tree, poll, cfg, prev_cards, prev_ids)
     except (StepError, LocatorMiss) + BackendError as exc:
         _stop_on_failure(tree, poll, cfg, exc)
         raise
@@ -832,8 +943,9 @@ def probe_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> dict:
     report control, which an EARLIER research's panel would supply), "url": the document's URL}.
     The start button's enabled state after its Invoke is unmeasured live, so `start_enabled` alone never says
     whether a research runs (X2-C-1)."""
-    doc = bind_conversation(tree, url)
+    doc = bind_conversation(tree, url, locs)
     ctx = _Poll(tree, locs, cfg, doc.id, url).snap()
+    resolve("prompt_input", ctx)   # positive anchor (spec 20-6, X2-A-4): without it "no start" proves nothing
     cards = _cards(ctx)
     sigs = _signals(ctx)
     return {"start_enabled": any(start.enabled for _turn, start in cards), "plan_cards": len(_control_turns(ctx)),
@@ -846,22 +958,29 @@ def edit_plan(tree, locs: dict, cfg: StepConfig, url: str, feedback: str,
     """`prev_cancel` = the `cancel` field of the previous plan result. Only after an
     "edit_fallback" result (plan_edit already invoked, canned turn present) is
     plan_edit not invoked again."""
-    doc = bind_conversation(tree, url)
+    doc = bind_conversation(tree, url, locs)
     poll = _Poll(tree, locs, cfg, doc.id, url)
     try:
         ctx = poll.snap()
+        resolve("prompt_input", ctx)   # positive anchor for the stop_response absence read by _signals
         cards = _cards(ctx)
-        if not cards:
+        controls = _control_turns(ctx)
+        if not cards or not controls:
             raise StepError("NO_PLAN_CARD", {})
-        turn = cards[-1][0]
+        sigs = _signals(ctx)
+        if sigs.started or _user_query_after(ctx, controls[-1]):
+            # a research runs or ran (or a user turn was posted after the card): never reopen it for edit (C-3)
+            raise StepError("ALREADY_STARTED", {"signal": sigs.started or "user_query_after_card",
+                                                "last_status": sigs.text})
+        # the newest plan-control turn only, and only with an enabled plan_start (X2-A-5; never an older card)
+        edit = resolve("plan_edit", ctx)
+        turn = locators._scope_roots("plan_card", ctx, "plan_edit")[0]
+        prev_ids = frozenset(t.id for t in controls)
         before = _after_card_turns(ctx, turn.id) or []
         need = len(before) + 1
         if prev_cancel == "edit_fallback" and before:
             need = len(before)  # the canned turn of the edit fallback is already there
         else:
-            edit = _find_in(turn, ctx, "plan_edit")
-            if not edit:
-                _raise_turn_miss(ctx, turn, "plan_edit")
             _act(tree, edit[0], ("invoke",), "plan_edit")
         poll.until(cfg.turn_timeout_s,
                    lambda c: len(_after_card_turns(c, turn.id) or []) >= need
@@ -872,7 +991,7 @@ def edit_plan(tree, locs: dict, cfg: StepConfig, url: str, feedback: str,
     except (StepError, LocatorMiss) + BackendError as exc:
         _stop_on_failure(tree, poll, cfg, exc)
         raise
-    return wait_plan_and_cancel(tree, locs, cfg, url, len(cards))
+    return wait_plan_and_cancel(tree, locs, cfg, url, len(cards), prev_ids)
 
 
 # -- approve and the research wait (spec 11-9/10/12, 21.3, 23) ----------------
@@ -979,6 +1098,7 @@ class _BoundReader:
 
     def _read(self) -> LocatorContext:
         all_docs = self.tree.documents()
+        _check_surfaces(all_docs, self.locs)   # X2-A-8: in the research wait this ends the wait (collect later)
         docs = [d for d in all_docs if d.value == self.url]
         if len(docs) != 1:
             raise StepError("CONVERSATION_MISMATCH", {"reason": "not_bound", "expected": self.url, "found": len(docs),
@@ -1032,6 +1152,9 @@ def approve(tree, locs: dict, cfg: StepConfig, url: str, expect_cards: Optional[
     controls = _control_turns(ctx)
     if not controls:
         raise StepError("NO_PLAN_CARD", {})
+    if _user_query_after(ctx, controls[-1]):
+        # a user turn after the newest card is what a research start posts: fail closed, never reopen (C-3)
+        raise StepError("ALREADY_STARTED", {"signal": "user_query_after_card", "last_status": sigs.text})
     if turns[-1].id != controls[-1].id:
         # a turn follows the card but no research signal does (the edit fallback's canned turn, an error turn):
         # nothing started; invoking the card's start through that turn is unmeasured live, so never (X2-C-3)
@@ -1208,11 +1331,12 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3). Returns False
     when a step of the sequence cannot be done (menu or link missing, a backend error, the reload never shows the
     fresh chat, a countdown that cannot be cancelled); raises CONVERSATION_MISMATCH when the re-entry lands on any
-    other URL or never re-binds. The only caller is wait_research (at most once, after stall_s)."""
+    other URL or never re-binds, and UNEXPECTED_SURFACE when a document outside `surfaces_allowed` shows up. The
+    only caller is wait_research (at most once, after stall_s)."""
     try:
         return _recover(tree, locs, cfg, url)
     except StepError as exc:
-        if exc.code == "CONVERSATION_MISMATCH":
+        if exc.code in ("CONVERSATION_MISMATCH", "UNEXPECTED_SURFACE"):
             raise
         return False
     except (LocatorMiss,) + BackendError:
@@ -1220,7 +1344,7 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
 
 
 def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
-    doc = bind_conversation(tree, url)
+    doc = bind_conversation(tree, url, locs)
     now = tree.snapshot(doc.id)
     if now.value != url or not _return_links(now, url):
         return False   # never reload without a way back

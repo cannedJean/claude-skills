@@ -504,8 +504,10 @@ class JobFiles:
             return job_mode or "D2"
         return job_mode
 
-    def prev_cancel(self) -> Optional[str]:
-        return self.state().get("cancel")
+    def prev_cancel(self, url: str) -> Optional[str]:
+        """The previous plan/edit result's `cancel`, only when that state belongs to `url` (X2-A-14)."""
+        st = self.state()
+        return st["cancel"] if st and st["url"] == url else None
 
     def save_state(self, **fields) -> None:
         if not self.is_job():
@@ -528,7 +530,7 @@ class JobFiles:
 class DriverParts:
     """What a step needs. `host`: gemini_host.Host (lock / ensure / touch); `open_tree(session)` -> UiTree for that
     instance (the real one switches this thread onto the hidden desktop first); `locs` / `step_config` default to
-    the bundled locators (+ locators.local.json) and default_step_config()."""
+    the bundled locators (+ the tool folder's locators.local.json) and default_step_config()."""
     host: Any
     open_tree: Callable[[Any], Any]
     locs: Optional[dict] = None
@@ -609,9 +611,20 @@ def _research_config(cfg: steps.StepConfig, step: str, deadline_s: Optional[int]
     return cfg
 
 
+def locator_override_path() -> Optional[str]:
+    """The one locator override file (spec R4, X2-A-7): `locators.local.json` in the tool folder (the folder of
+    host.json, %LOCALAPPDATA%\\agy-deep-research), read by the driver and by doctor alike. The script folder is never
+    read: the driver may run from a skill copy that setup made. None without LOCALAPPDATA (no override)."""
+    try:
+        return os.path.join(os.path.dirname(gemini_host.default_state_path()), "locators.local.json")
+    except ValueError:
+        return None
+
+
 def load_bundled_locators() -> dict:
     from pathlib import Path
-    return locators.load_locators(Path(SCRIPT_DIR) / "locators.json", Path(SCRIPT_DIR) / "locators.local.json")
+    override = locator_override_path()
+    return locators.load_locators(Path(SCRIPT_DIR) / "locators.json", Path(override) if override else None)
 
 
 def default_stub(environ=None) -> str:
@@ -781,9 +794,9 @@ def step_plan(run: StepRun) -> None:
 
 def step_edit(run: StepRun) -> None:
     url = run.args.resume_url
-    steps.bind_conversation(run.tree, url)   # nothing is acted on before the job's conversation is bound
+    steps.bind_conversation(run.tree, url, run.locs)   # nothing is acted on before the job's conversation is bound
     _say(format_conversation_line(conversation_id_from_url(url), url))
-    prev = run.job.prev_cancel()
+    prev = run.job.prev_cancel(url)
     res = steps.edit_plan(run.tree, run.locs, run.cfg, url, run.args.edit_prompt, prev_cancel=prev)
     run.job.save_state(step="edit", url=url, cancel=res["cancel"], cards=res["cards"], host_mode=run.session.mode,
                        browser_pid=run.session.browser_pid)
@@ -902,7 +915,7 @@ def step_approve(run: StepRun) -> None:
     st = run.job.state()
     if not st or st["url"] != url:   # only the plan this job reviewed (its plan/edit step's driver state)
         raise steps.StepError("PLAN_CARD_STALE", {"reason": "no_reviewed_state"})
-    steps.bind_conversation(run.tree, url)   # nothing is acted on before the job's conversation is bound
+    steps.bind_conversation(run.tree, url, run.locs)   # nothing is acted on before the job's conversation is bound
     _say(format_conversation_line(conversation_id_from_url(url), url))
     _approve_and_report(run, url, st["cards"])
 
@@ -910,7 +923,7 @@ def step_approve(run: StepRun) -> None:
 @_research_step
 def step_collect(run: StepRun) -> None:
     url = run.args.resume_url
-    steps.bind_conversation(run.tree, url)
+    steps.bind_conversation(run.tree, url, run.locs)
     _say(format_conversation_line(conversation_id_from_url(url), url))
     _research_to_report(run, url)
 

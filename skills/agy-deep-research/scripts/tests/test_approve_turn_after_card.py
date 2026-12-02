@@ -96,6 +96,16 @@ class OrchestratorKeepsThePlanTests(unittest.TestCase):
         self.assertEqual(saved["status"], "error")
         self.assertFalse(dr.approve_clicked_nothing(res))
 
+    def test_plan_card_stale_of_an_auto_job_says_start_a_new_job(self):
+        # an auto job has no reviewed plan to read again: edit is refused for it, so the hint never offers edit
+        res = {"step": "auto", "seq": 1, "status": "error", "code": "PLAN_CARD_STALE", "exit_code": 2,
+               "confirm_clicked": False, "details": {"reason": "turn_after_card", "cards": 1}}
+        hint = dr.failure_hint(res, "PLAN_CARD_STALE")
+        self.assertEqual(hint, dr.PLAN_CARD_STALE_AUTO_HINT)
+        self.assertIn("new job", hint)
+        self.assertNotIn("edit", hint)
+        self.assertEqual(dr.failure_hint(dict(res, step="approve"), "PLAN_CARD_STALE"), dr.PLAN_CARD_STALE_HINT)
+
     def test_already_started_still_sends_the_job_to_collect(self):
         res = {"step": "approve", "seq": 3, "status": "error", "code": "ALREADY_STARTED", "exit_code": 2,
                "confirm_clicked": False}

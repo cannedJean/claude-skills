@@ -23,6 +23,10 @@ from test_conversation_identity import FAKE_DRIVER_SRC, driver_stdout, make_run 
 from test_driver_research import BOUND, BOUND_ID, REPORT_H1, ResearchHarness, research  # noqa: E402
 
 
+def acts(tree):
+    return [a for a in tree.actions if a[0] == "act"]
+
+
 class CollectGateResearchStartedTests(ResearchHarness):
     """The fixture models plan_start as enabled while the research runs and after it finished (unmeasured live)."""
 
@@ -73,10 +77,6 @@ class CollectGateResearchStartedTests(ResearchHarness):
         p_run.assert_not_called()
         self.assertIs(res["probe"]["research_started"], False)
         self.assertIn('"research_started": false', probes[0])
-
-
-def acts(tree):
-    return [a for a in tree.actions if a[0] == "act"]
 
 
 class ProbePageContractTests(unittest.TestCase):

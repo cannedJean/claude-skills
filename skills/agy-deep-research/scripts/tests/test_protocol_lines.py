@@ -174,6 +174,36 @@ class ProgressLineQuotingControlTests(unittest.TestCase):
         self.assertEqual(res.get("host_mode"), "D2", res)
         self.assertIs(res.get("research_completion_verified"), True, res)
 
+    def test_report_title_quoting_confirm_does_not_make_collect_started_research(self):
+        # the provenance line carries Gemini's report title: a title quoting the confirm line is not a click
+        stdout = driver_stdout(title="연구 노트: " + relay_step.LINE_CONFIRM + " 이후의 변화")
+        run, res, code = self._run_collect(stdout, seq=3)
+        self.assertFalse(run.confirm_clicked)
+        self.assertEqual((res["status"], code), ("completed", 0), res)
+
+    def test_meta_json_and_hook_lines_never_count_as_control_lines(self):
+        quoted = relay_step.LINE_CONFIRM + " / " + relay_step.LINE_PROMPT_SENT + " / " + relay_step.LINE_MONITOR
+        hook = json.dumps({"event": "on_plan_generated", "plan": "1. " + quoted}, ensure_ascii=False, indent=2)
+        stdout = "\n".join([
+            relay_step.RESEARCH_META_PREFIX + json.dumps({"last_status": quoted}, ensure_ascii=False),
+            json.dumps({"note": quoted}, ensure_ascii=False),
+            '"' + quoted + '"',
+            relay_step.MARK_START, hook, relay_step.MARK_END,
+        ]) + "\n"
+        run = relay_run(self.job, self.relay_dir, stdout, allow_missing=False, name="lines_1")
+        self.assertFalse(run.confirm_clicked)
+        self.assertFalse(run.prompt_sent)
+        self.assertFalse(run.monitoring)
+        self.assertIsNone(run.guard_trip)
+        # the same lines outside those places still count (the driver prints them at line start)
+        run = relay_run(self.job, self.relay_dir, stdout + relay_step.LINE_PROMPT_SENT + "\n", name="lines_2")
+        self.assertTrue(run.prompt_sent)
+        self.assertEqual(relay_step.parse_hook(run)["plan"], "1. " + quoted)
+        # any line inside the hook block, also one without a JSON prefix
+        run = relay_run(self.job, self.relay_dir, "\n".join([relay_step.MARK_START, quoted, relay_step.MARK_END, ""]),
+                        name="lines_3")
+        self.assertFalse(run.confirm_clicked or run.prompt_sent or run.monitoring)
+
     def test_only_a_whole_report_marker_line_starts_the_report(self):
         text = "x " + relay_step.REPORT_START + "\n" + driver_stdout()
         self.assertTrue(relay_step.before_report(text).startswith("x " + relay_step.REPORT_START))

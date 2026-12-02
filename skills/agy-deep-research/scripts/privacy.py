@@ -165,6 +165,8 @@ def _nav_regions(doc: Node):
 def region_check(doc: Node) -> Tuple[bool, str]:
     seen = set()
     for n, _ in doc.walk():
+        if not n.id:
+            return False, "empty_id"   # every allowed-region decision is by id: an empty one fails closed (X2-A-13)
         if n.id in seen:
             return False, "duplicate_ids"
         seen.add(n.id)

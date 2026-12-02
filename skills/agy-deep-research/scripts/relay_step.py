@@ -105,7 +105,8 @@ def scrub_text(value):
     return _fallback_scrub(value)
 
 
-_SCRUBBED_KEYS = ("message", "hint", "plan_preview", "stderr_tail", "stdout_tail", "error", "detail")
+_SCRUBBED_KEYS = ("message", "hint", "plan_preview", "stderr_tail", "stdout_tail", "error", "detail",
+                  "plan", "details")   # the driver scrubs the plan at the source; the relay does it again (X2-A-10)
 
 
 def _scrub_line(line):
@@ -127,7 +128,21 @@ def scrub_result(res):
     return res
 
 
+ACTED_FLAGS = ("prompt_sent", "edit_button_clicked", "confirm_clicked")   # what the STEP_ALREADY_ACTED gate reads
+
+
 def write_result(path, res):
+    """Write result.json. The acted flags are sticky per seq (X2-A-3): a flag the previous result of the same seq set
+    stays set in every later result of that seq (the gate's own result, a Fail result), so the gate keeps refusing."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, ValueError):
+        prev = None
+    if isinstance(prev, dict) and prev.get("seq") == res.get("seq"):
+        for k in ACTED_FLAGS:
+            if prev.get(k):
+                res[k] = True
     write_json_atomic(path, scrub_result(res))
 
 for _s in (sys.stdout, sys.stderr):
@@ -427,6 +442,23 @@ class Run:
         return "".join(self.err)
 
 
+# stdout lines that carry data (Gemini text may be quoted in them), never a control line: the provenance and meta
+# records, JSON lines and JSON members (the plan-review hook payload)
+_DATA_LINE_PREFIXES = (PROVENANCE_PREFIX.strip(), RESEARCH_META_PREFIX.strip(), "{", '"')
+
+
+def _record_progress(run, m, progress_path):
+    """A progress line (`[Ns] Progress: <text>`): kept on the run and appended (scrubbed) to progress.jsonl."""
+    run.progress = (int(m.group(1)), m.group(2).strip())
+    if progress_path:
+        try:
+            with open(progress_path, "a", encoding="utf-8", newline="\n") as pf:
+                pf.write(json.dumps({"ts": now_iso(), "elapsed_s": run.progress[0], "text": scrub_text(run.progress[1])},
+                                    ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+
 def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, progress_path=None, extra_env=None,
                conversation_path=None, conversation_meta=None):
     env = dict(os.environ)
@@ -444,6 +476,7 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
             raise Fail("CMDLINE_TOO_LONG", str(e), 3, "the driver lacks --prompt-file; update it or shorten the prompt")
         raise Fail("DRIVER_CRASH", f"could not start the driver: {e}", 3)
     lock = threading.Lock()
+    in_hook = [False]
 
     def reader(stream, lines, path, is_out):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -458,15 +491,14 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                     run.in_report = True   # the report may quote anything: no control line counts after this
                 if run.in_report:
                     continue   # the report body may quote any control line: none of them counts
+                if line.strip() in (MARK_START, MARK_END):
+                    in_hook[0] = line.strip() == MARK_START
+                    continue
+                if in_hook[0]:
+                    continue   # the plan-review hook payload is Gemini's plan text: no control line inside it
                 m = PROGRESS_LINE_RE.match(line)
                 if m:   # a progress line (Gemini's status / thought title) is never a control line (X2-C-6)
-                    run.progress = (int(m.group(1)), m.group(2).strip())
-                    if progress_path:
-                        try:
-                            with open(progress_path, "a", encoding="utf-8", newline="\n") as pf:
-                                pf.write(json.dumps({"ts": now_iso(), "elapsed_s": run.progress[0], "text": scrub_text(run.progress[1])}, ensure_ascii=False) + "\n")
-                        except OSError:
-                            pass
+                    _record_progress(run, m, progress_path)
                     continue
                 if run.conversation is None and line.lstrip().startswith(CONVERSATION_PREFIX):
                     conv = parse_conversation_line(line)
@@ -478,6 +510,8 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                             except OSError:
                                 pass
                     continue
+                if line.lstrip().startswith(_DATA_LINE_PREFIXES):
+                    continue   # provenance / meta / JSON: may quote Gemini text (a report title), never a control line
                 if LINE_CONFIRM in line:
                     run.confirm_clicked = True
                 elif LINE_EDIT in line:
@@ -496,13 +530,7 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                 else:
                     m = PROGRESS_RE.search(line)
                     if m:
-                        run.progress = (int(m.group(1)), m.group(2).strip())
-                        if progress_path:
-                            try:
-                                with open(progress_path, "a", encoding="utf-8", newline="\n") as pf:
-                                    pf.write(json.dumps({"ts": now_iso(), "elapsed_s": run.progress[0], "text": scrub_text(run.progress[1])}, ensure_ascii=False) + "\n")
-                            except OSError:
-                                pass
+                        _record_progress(run, m, progress_path)
 
     t_out = threading.Thread(target=reader, args=(proc.stdout, run.out, out_path, True), daemon=True)
     t_err = threading.Thread(target=reader, args=(proc.stderr, run.err, err_path, False), daemon=True)
@@ -736,7 +764,7 @@ def do_step(job, req, relay_dir, result_path):
             prev = json.load(f)
     except (OSError, ValueError):
         prev = None
-    if prev and prev.get("seq") == seq and (prev.get("prompt_sent") or prev.get("edit_button_clicked") or prev.get("confirm_clicked")):
+    if prev and prev.get("seq") == seq and any(prev.get(k) for k in ACTED_FLAGS):
         res = base_result(req)
         res.update({"status": "error", "code": "STEP_ALREADY_ACTED", "exit_code": 2, "previous": {k: prev.get(k) for k in ("status", "code", "prompt_sent", "edit_button_clicked", "confirm_clicked", "url")},
                     "message": "this request already acted on the Gemini app (prompt/feedback typed or start clicked); not running the driver again",

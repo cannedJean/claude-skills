@@ -42,7 +42,6 @@ class RecoveryMismatchKeepsBookkeepingTests(ResearchHarness):
         self.assertGreaterEqual(rec["details"]["longest_no_change_s"], 600)
         self.assertEqual(rec["details"]["reason"], "reentry")   # the original details are kept
 
-
     def test_label_drift_mid_wait_keeps_the_wait_bookkeeping(self):
         spec = research("r03", frozen=True)
         add_state(spec, "drift", "r03", lambda st: [c["children"].remove(p) for c in walk(st["documents"][0])

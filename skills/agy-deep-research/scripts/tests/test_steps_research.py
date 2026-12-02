@@ -420,12 +420,20 @@ class ApproveTests(unittest.TestCase):
                 self.assertEqual(acts(tree), [])
 
     def test_approve_refuses_when_any_turn_follows_newest_card_without_a_research_signal(self):
-        for case in ("notify_only", "error_turn"):
+        # r06 is a started research: the start posted the user-query turn uq2 after the card. With every other
+        # research signal removed that user turn alone keeps it ALREADY_STARTED (fail closed: the job is never
+        # reopened for edit, C-3 refinement). Only a turn after the card with no user-query turn and no research
+        # signal (the edit fallback's canned turn, an error turn) is PLAN_CARD_STALE turn_after_card (X2-C-3).
+        for case, user_query, code in (("notify_only", True, "ALREADY_STARTED"),
+                                       ("error_turn", True, "ALREADY_STARTED"),
+                                       ("error_turn_without_user_query", False, "PLAN_CARD_STALE")):
             with self.subTest(case=case):
                 spec = load("research_flow_ko.json")
                 spec["state"] = "r06"
                 remove(spec, "b_stop", ["r06"])
                 remove(spec, "research_panel", ["r06"])
+                if not user_query:
+                    remove(spec, "uq2", ["r06"])
                 if case == "notify_only":
                     remove(spec, "r1_status", ["r06"])
                 else:
@@ -434,9 +442,11 @@ class ApproveTests(unittest.TestCase):
                 tree = TimelineTree(spec, clock)
                 with self.assertRaises(steps.StepError) as cm:
                     steps.approve(tree, locs(), cfg(clock), BOUND)
-                # no research signal after the card: nothing started, never "collect later" (X2-C-3)
-                self.assertEqual(cm.exception.code, "PLAN_CARD_STALE")
-                self.assertEqual(cm.exception.details["reason"], "turn_after_card")
+                self.assertEqual(cm.exception.code, code)
+                if code == "PLAN_CARD_STALE":
+                    self.assertEqual(cm.exception.details["reason"], "turn_after_card")
+                else:
+                    self.assertEqual(cm.exception.details["signal"], "user_query_after_card")
                 self.assertEqual(acts(tree), [])
 
     def test_approve_empty_allow_list_raises_unexpected_surface_and_never_invokes(self):

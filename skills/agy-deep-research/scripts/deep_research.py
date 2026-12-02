@@ -143,6 +143,10 @@ PLAN_CARD_STALE_HINT = (
     "nothing was clicked: the plan card on screen is not the one this job reviewed (or no reviewed plan state was "
     "recorded for this conversation). Read the current plan again (edit) or start a new job; never approve blind."
 )
+PLAN_CARD_STALE_AUTO_HINT = (
+    "nothing was clicked: the plan card this auto run made is not startable as it was (a turn follows it, its start "
+    "is gone or its countdown still runs). An auto job has no reviewed plan to read again: start a new job."
+)
 PLAN_STEP_HINT = (
     "another job or the user moved the shared Gemini page during this step; nothing from it was used. Repeat the step "
     "when no other job is driving the Gemini app (one job drives the app at a time)."
@@ -321,7 +325,7 @@ def failure_hint(res: dict, code: str) -> str | None:
     if code in RESEARCH_LATER_CODES:
         return RESEARCH_LATER_HINT
     if code == "PLAN_CARD_STALE":
-        return PLAN_CARD_STALE_HINT
+        return PLAN_CARD_STALE_AUTO_HINT if res.get("step") == "auto" else PLAN_CARD_STALE_HINT
     if code != "CONVERSATION_MISMATCH":
         return None
     if approve_clicked_nothing(res):
@@ -856,10 +860,17 @@ def compose_goal_rubric(
     return "\n".join(lines)
 
 
+ARGON_FAMILY = ("argon", "아르곤", "carbon", "카본")   # spec 21.1: 카본 inherits Argon's long settings (X2-A-12)
+
+
+def _argon_family(gemini_model) -> bool:
+    return str(gemini_model or "").strip().casefold() in ARGON_FAMILY
+
+
 def resolve_effective_deadline(explicit_deadline: int | None, gemini_model: str) -> int:
     if explicit_deadline is not None and int(explicit_deadline) > 0:
         return int(explicit_deadline)
-    if str(gemini_model).lower() == "argon":
+    if _argon_family(gemini_model):
         return ARGON_PLAN_DEADLINE
     return DEFAULT_PLAN_DEADLINE
 
@@ -867,7 +878,7 @@ def resolve_effective_deadline(explicit_deadline: int | None, gemini_model: str)
 def resolve_effective_timeout(explicit_timeout: int | None, gemini_model: str) -> int:
     if explicit_timeout is not None and int(explicit_timeout) > 0:
         return int(explicit_timeout)
-    if str(gemini_model).lower() == "argon":
+    if _argon_family(gemini_model):
         return ARGON_TIMEOUT
     return DEFAULT_TIMEOUT
 
@@ -1006,6 +1017,12 @@ def check_sync_status(target_dir: Path) -> dict:
 
 def cmd_setup(a) -> int:
     target_dir = resolve_target_skill_dir(getattr(a, "target_dir", None))
+    try:   # R1 (X2-A-6): never write under the Gemini app directory; refused before anything is copied or run
+        _outside_app_dir(target_dir)
+        if getattr(a, "with_venv", False):
+            _outside_app_dir(venv_dir())
+    except gemini_host.HostRefused as exc:
+        return _fail("setup", exc)
     scripts_dst = target_dir / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)
 
@@ -1540,7 +1557,8 @@ def signed_in_state(doc, ctx) -> bool:
 
 
 def _override_keys() -> list:
-    data = read_json_safe(Path(_rdr().SCRIPT_DIR) / "locators.local.json") or {}
+    override = _rdr().locator_override_path()   # the driver's own override file (X2-A-7)
+    data = (read_json_safe(Path(override)) if override else None) or {}
     locs = data.get("locators") if isinstance(data.get("locators"), dict) else {}
     return sorted(locs)
 
