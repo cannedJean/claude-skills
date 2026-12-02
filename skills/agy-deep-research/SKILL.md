@@ -1,55 +1,51 @@
 ---
 name: agy-deep-research
-description: Use when the user asks for Gemini Deep Research ("딥리서치", "Gemini Deep Research", "/local-gemini-deep-research") or wants exhaustive multi-source web research run on their own Gemini subscription in a local Chrome window on gemini.google.com (or the Windows Gemini desktop app), with no API key. Not for delegating coding work to agy (agy-delegate) and not for research Claude performs itself with its own web tools (anthropic-skills:deep-research).
+description: Use when the user asks for Gemini Deep Research ("딥리서치", "Gemini Deep Research", "/local-gemini-deep-research") or wants exhaustive multi-source web research run on their own Gemini subscription through the Windows Gemini desktop app, with no API key and nothing shown on their screen. Not for delegating coding work to agy (agy-delegate) and not for research Claude performs itself with its own web tools (anthropic-skills:deep-research).
 ---
 
 # agy-deep-research
 
-You (Claude) are the orchestrator. `scripts/deep_research.py` drives Gemini through the Antigravity CLI (`agy`), by default in a visible Chrome window on its own profile (`--browser chrome`; the patched desktop app is `--browser app`): Gemini proposes a research plan, you review it against acceptance criteria you wrote beforehand, Gemini researches for 5–15 minutes, and you check the report against the same criteria before handing it over. The script's gates reject malformed steps; whether the plan and the report are good enough is your judgment.
+You (Claude) orchestrate; Gemini Deep Research runs on the user's own subscription. `scripts/deep_research.py` hands each step to the Antigravity CLI (`agy`), which runs one relay step; the driver operates the **unmodified Gemini desktop app through Windows UI Automation on a hidden desktop** (`agy-deep-research`) with a dedicated profile. Nothing appears on the user's screen, no browser and no debugging port are involved, and the app's install folder is never written. Gemini proposes a research plan, you review it against acceptance criteria you wrote first, Gemini researches (minutes to tens of minutes), and you check the report against the same criteria.
 
-`DR` below means `python "<this skill's directory>/scripts/deep_research.py"`. Every command prints JSON; on failure read `code` and `hint`.
+`DR` below means `python "<this skill's directory>/scripts/deep_research.py"`. Every command prints JSON; on failure read `code`, `exit_code` and `hint`.
 
-**Use for** multi-source comparisons, market or literature surveys, anything worth minutes of autonomous browsing with citations.
-**Do not use for** single-fact lookups (search directly), machines without Google Chrome (or the Gemini desktop app), or when the user wants Claude's own research.
+**Use for** multi-source comparisons, market or literature surveys, anything worth minutes of autonomous browsing with citations. **Not for** single-fact lookups, machines other than Windows, or when the user wants Claude's own research.
 
 ## Rules
 
-- **Supervised by default.** Use `auto` only when the user said to skip plan review *and* the model is not Argon. A bad plan costs a full research run of the user's quota.
-- **One job drives Gemini at a time.** The Chrome window (or app) has one shared Gemini page; a second job's step makes the first one's result get refused.
-- **Never run a research step before step 0 is settled.** The first step opens the Chrome window (app mode: patches the installed app) without asking.
-- **Do not rewrite the user's topic to dodge a filter.** If `init` returns `warnings` (sensitive Korean keywords; substring match, so `정치경제학` also hits) or a step fails with `SAFETY_BLOCKED`, tell the user which words hit and agree on wording with them. A warning alone blocks nothing; a harmless hit can proceed once the user knows.
+- **Supervised by default.** `auto` only when the user said to skip plan review *and* the Gemini model is not Argon (or 카본). A bad plan costs a full research run of the user's quota.
+- **One job at a time, from `plan` to its last `collect`.** The hidden instance shows one conversation and no step navigates back to one. Once another job's `plan`, or `app close`, replaces it, the first job can no longer be edited, approved or collected (the conversation stays in the account's Gemini history).
+- **Only `DR` commands touch Gemini.** Never run `relay_step.py`, `run_deep_research.py` or `fg_tracer.py` yourself, never start or kill `Gemini.exe`, never pass app switches, never write under `%LOCALAPPDATA%\Google\Gemini\`.
+- **No visible mode for jobs.** No command takes `--show`. Only `signin` opens a window, for the user to sign in; `doctor` and every job step stay on the hidden desktop.
+- **Stop on `FOREGROUND_INVARIANT_VIOLATED`.** The tool's Gemini took the focus or showed a window on the user's desktop. The job is spent: tell the user, and start a new job only after the cause is known.
+- **D1 is "research completion unverified".** When a result has `host_mode: "D1"` / `research_completion_verified: false`, say so at the top of your report (step 8); never call that report complete.
+- **Locator overrides need consent.** Write `%LOCALAPPDATA%\agy-deep-research\locators.local.json` only after the user agreed to the exact snippet.
+- **Never sign in for the user** and never type into a login form; `signin` only waits for them.
+- **Do not rewrite the user's topic to dodge a filter.** If `init` returns `warnings` (sensitive Korean keywords; substring match, so `정치경제학` also hits) or a step fails with `SAFETY_BLOCKED`, tell the user which words hit and agree on wording with them. A warning alone blocks nothing.
 
-## Workflow
+## First-time setup (once per PC)
 
-### 0. Preflight, then tell the user what will open
+Needs Windows, Python 3.9+, the Gemini desktop app installed for the user, `agy` signed in, and the sibling skill `agy-delegate`. What the user does by hand: agree to the venv download, and sign in once in step 3.
+
+1. `$DR preflight` (read-only). Exit 4: read `checks` / `codes`; `checks.agy_preflight` not ok means agy is missing or signed out. `UNSUPPORTED_PLATFORM`: stop. `APP_NOT_INSTALLED`: the user installs the Gemini desktop app. `sync_status` not `in_sync`: run `$DR setup`.
+2. `checks.uia.ok: false` (`UIA_UNAVAILABLE`): ask the user, then `$DR setup --with-venv`. It downloads the hash-pinned `comtypes==1.4.11` from PyPI into the skill's own venv (`%LOCALAPPDATA%\agy-deep-research\venv`); nothing is installed into the system Python.
+3. Tell the user, then `$DR signin`: a Gemini window of the dedicated profile opens **on their screen**; they sign in to their Google account there and answer any first-run dialog. Nothing is typed for them. It closes itself once sign-in is detected (`signed_in: true`), or after `--timeout` (900 s) with `NOT_SIGNED_IN`.
+4. Optional, no quota: `$DR doctor` checks the hidden instance (`signed_in`, locator `summary`, `foreground`).
 
 ```bash
 $DR preflight
+$DR setup --with-venv
+$DR signin
+$DR doctor
 ```
 
-Read-only. New jobs run in Chrome mode; look at `checks.chrome`:
+## Workflow
 
-- `found: false`: Google Chrome is missing. Tell the user; stop, or use the app only if they ask for it.
-- `profile_exists: false` (first run): before the first `plan`, tell the user and wait for a yes:
-  1. A visible Chrome window opens on a separate profile (`profile_dir`), not their everyday Chrome, showing gemini.google.com.
-  2. They sign in to their Google account in that window once. You never sign in for them.
-  3. While it is open, the window listens on a local debugging port (`port`), which local programs could use to control it. Closing the window stops it; nothing installed is modified.
-- Otherwise continue. The window may already be open (`cdp_alive`); the next step reuses it, or reopens it if it was closed.
+**0. Preflight and tell the user.** Run `$DR preflight`. Tell the user the research uses their Gemini quota and runs invisibly, one job at a time.
 
-Only if the user asks for the desktop app, pass `--browser app` to `init` and follow [references/app-mode.md](references/app-mode.md) instead (it patches the installed app and needs its own consent).
+**1. Fix what preflight reports**: exit 4 as in the setup section; `warnings` name an orphan instance (`app close` when no job is active) or an app version change (`doctor` first).
 
-### 1. Fix what preflight reports
-
-Exit 4: fix what `checks` shows before going on. `sync_status` other than `in_sync`: run `$DR setup` (copies the relay scripts to the agy skill directory), then preflight again.
-
-### 2. Write `prompt.md` and `goal.md` as two different files
-
-If the request does not say what to compare, by which measures, at what scale, or in which language the report should be, ask the user once before writing: the goal is fixed before any plan exists, and a guessed scope cannot be reviewed against. Write both files to a temp directory, not the job directory (init creates that).
-
-- **`prompt.md` is for Gemini**: what to research and how to report. Use the 5-block XML form in [references/prompt-spec.md](references/prompt-spec.md), or write a plain objective and add `--compose-xml` to `init`, which wraps it. Inline any code or schema the research needs: Gemini cannot read local paths.
-- **`goal.md` is for you**: the checklist you will hold the plan and the report against. Gemini never sees it. Write it before you see any plan, so the plan cannot talk you into its own scope. Identical prompt and goal text is rejected (`IDENTICAL_PROMPT_AND_GOAL`).
-
-`goal.md` has four parts, each item checkable as yes/no:
+**2. Write `prompt.md` and `goal.md`, two different files, in a temp directory.** If the request does not say what to compare, by which measures, at what scale, or in which report language, ask once first. `prompt.md` is for Gemini: the 5-block XML form in [references/prompt-spec.md](references/prompt-spec.md) (or a plain objective plus `--compose-xml`), with any code or schema inlined (Gemini cannot read local paths). `goal.md` is for you, written before any plan exists, every item checkable yes/no:
 
 ```markdown
 # Acceptance criteria: vector DB comparison
@@ -57,88 +53,82 @@ If the request does not say what to compare, by which measures, at what scale, o
 - [ ] Milvus, Qdrant, Weaviate, pgvector (each one, not "several")
 ## Must report
 - [ ] Recall@10, p99 latency, memory per 10M vectors, each with dataset and hardware named
-- [ ] Monthly cost at 100M vectors, managed vs. self-hosted
 ## Out of scope
 - [ ] No embedding-model comparison, nothing older than 2023
 ## Source standard
 - [ ] Numbers come from papers, official docs, or reproducible benchmarks, not vendor blog claims alone
 ```
 
-### 3. Create the job
+**3. Create the job** with a bare id (a path inside a git repository is `GIT_REPO_ESCAPE`; only `--out` may point into the project). Check `warnings` and `architecture_warnings`.
 
 ```bash
 $DR init --job vector-db --prompt-file prompt.md --goal-file goal.md --out ./reports/vector-db.md
 ```
 
-Pass a bare id to `--job` (or omit it and read `job_id` from the output). The job is then created in the isolated jobs root outside any repository. A path such as `./jobs/x` inside a git repository is rejected (`GIT_REPO_ESCAPE`); only `--out` may point into the project (its folder is created). The Gemini model defaults to Pro; pass `--gemini-model argon` only when the user asks for it ([references/cli.md](references/cli.md)). Check `warnings` (rule above) and `architecture_warnings` (local-path reference, JSON-only request) and fix the prompt before continuing.
-
-### 4. Get the plan and review it against `goal.md`
+**4. Get the plan and review it against `goal.md`** item by item: covered / missing / contradicted ([prompts/plan_review_guide.md](prompts/plan_review_guide.md)). `plan` takes minutes; run it in the background if your shell would time out.
 
 ```bash
 $DR plan --job vector-db
 ```
 
-Takes several minutes (run it in the background if your shell call would time out). Then go through `goal.md` item by item against the returned `plan` and mark each covered / missing / contradicted. Do not approve a plan because it "looks thorough". [prompts/plan_review_guide.md](prompts/plan_review_guide.md) lists what to look for.
-
-### 5. Fix gaps with `edit`, at most twice
+**5. Fix gaps with `edit`, at most twice.** Imperative changes only (Add, Remove, Reorder, Pin); a question is `FEEDBACK_INTERROGATIVE_DENIED`. Re-review each revised plan. After two edits that still leave goal items missing, show the user the plan and the gaps instead of looping.
 
 ```bash
 $DR edit --job vector-db --feedback "Add a step measuring pgvector HNSW memory per 10M vectors. Remove the embedding-model comparison."
 ```
 
-Feedback is imperative changes only (Add, Remove, Reorder, Pin). A question makes Gemini answer in prose instead of producing a plan card and is rejected (`FEEDBACK_INTERROGATIVE_DENIED`). Re-review the new plan the same way. The code has no limit on rounds; **after two edits that still leave goal items missing, stop and show the user the plan and the missing items** rather than looping, since each round costs minutes and the prompt is usually what needs fixing.
-
-### 6. Approve, then wait in the background
+**6. Approve, then collect in the background.** `--reason` maps plan items to goal items (20+ characters, enforced; it is the audit record). Start `collect` as a background command: it streams the worker and exits when the report is in. Tell the user it is running; do not poll `status` in a loop and start no other job meanwhile.
 
 ```bash
-$DR approve --job vector-db --no-wait --reason "plan_v2 covers all four engines, the three metrics with dataset/hardware, cost at 100M; embedding comparison removed."
+$DR approve --job vector-db --no-wait --reason "plan_v2 covers all four engines and the three metrics with dataset/hardware; embedding comparison removed."
 $DR collect --job vector-db
 ```
 
-`--reason` must say which plan items satisfy which goal items (20+ characters, enforced; it is the audit record). `approve --no-wait` returns once the research has started. Start `collect` as a **background command**: it tails the worker and exits when the report is in, so you are notified without polling. Tell the user it is running and stop; do not sleep-loop on `status`, and do not start another job meanwhile.
+**7. Check the report** when `collect` returns `status: "completed"`: read `report_file` and `goal.md`; judge every goal item met / partial / missing; search for `검증 가능한 공개 근거 불충분` / `Insufficient verified evidence`; look at `sources_count`, `report_warnings`, `host_mode`, `research_completion_verified`; spot-check that the "Must report" numbers carry citations.
 
-### 7. Check the report against `goal.md` before reporting
+**8. Report to the user**: report path, verdict per goal item, unverified points, source count, the conversation `url`. If `research_completion_verified` is false, start with "research completion unverified (fallback mode D1)" and present the report as possibly incomplete. For partial or missing items, let the user choose: accept, a new job with a tightened prompt, or another way. Never rerun on your own.
 
-When `collect` returns `completed`, read `report_file` and `goal.md` and:
+**9. Close the hidden instance** when no other job of this skill is active: `$DR app close` (only the tool's instances; never the user's Gemini). After a D1 job do it promptly: while a D1 instance runs, the user's own Gemini app cannot open.
 
-1. Judge every goal item: **met** (with the section that meets it), **partial** (what is thin or unsourced), or **missing**.
-2. Search the report for `검증 가능한 공개 근거 불충분` / `Insufficient verified evidence` and list what Gemini could not verify.
-3. Look at `sources_count` and `report_warnings` in the output. `NO_SOURCES` or `REFUSAL_SUSPECTED` means read the report top before anything else; `GOAL_CHANGED_SINCE_INIT` means the criteria were edited mid-job.
-4. Spot-check that the numbers answering "Must report" items carry a citation.
-
-### 8. Report to the user
-
-Give the report path, then the verdict per goal item, the unverified points, the source count, and the Gemini conversation `url`. If anything is partial or missing, say exactly what, and let the user decide between accepting it, a new job with a tightened prompt, or filling the gap another way. Do not rerun on your own and do not describe a report with missing items as complete.
+```bash
+$DR app close
+```
 
 ## `auto` (no plan review)
+
+Only under the first rule. Steps 0–2 and 7–9 still apply; follow it with a background `$DR collect --job quick-scan`.
 
 ```bash
 $DR auto --job quick-scan --prompt-file prompt.md --goal-file goal.md --out ./reports/quick-scan.md --no-wait
 ```
 
-Only under the rule above. Steps 0–2 and 7–8 still apply; follow it with a background `$DR collect --job quick-scan`.
-
-## Common failures
+## Codes you will meet most
 
 | Code (exit) | Meaning | Do |
 |---|---|---|
-| `GIT_REPO_ESCAPE` (5) | Job path is inside a git repository | Pass a bare id to `--job` |
-| `IDENTICAL_PROMPT_AND_GOAL` (5) | Same text for prompt and goal | Rewrite `goal.md` as the checklist in step 2 |
-| `FEEDBACK_INTERROGATIVE_DENIED` (5) | Edit feedback asks a question | Restate as Add / Remove / Reorder / Pin |
-| `APPROVAL_GATE_REASON_TOO_SHORT` (5) | `--reason` under 20 characters | Map plan items to goal items |
-| `PLAN_TIMEOUT` / `SAFETY_BLOCKED` (2) | No plan card: prompt read as a question, or filtered | Reshape the prompt as a research task; for a filter hit, involve the user |
-| `CONVERSATION_MISMATCH` (2) | The shared app page was moved during the step | Nothing was saved. When no other job is running, `collect` again (or repeat the refused `plan` / `edit` / `approve`) |
-| `REPORT_QUALITY_GATE_FAILED` / `REPORT_STRUCTURE_INVALID` (2) | Report too short or has no Markdown heading (e.g. the prompt asked for JSON only) | Show the user the staged `relay/report_<seq>.md`; fix the prompt in a new job |
-| `CHROME_NOT_FOUND` / `CHROME_CDP_NOT_READY` (3) | Chrome missing, or a window of the dedicated profile was opened without the port | Tell the user to install Chrome or close those windows; repeat the step |
-| `GEMINI_PAGE_NOT_FOUND` / `UI_SELECTOR_TIMEOUT` (3) | Usually not signed in | Ask the user to sign in in the Chrome window, then repeat the step |
-| `CDP_NOT_READY` / `ASAR_PATTERN_MISMATCH` (3) | App mode only | [references/app-mode.md](references/app-mode.md) |
+| `GIT_REPO_ESCAPE` / `IDENTICAL_PROMPT_AND_GOAL` / `FEEDBACK_INTERROGATIVE_DENIED` / `APPROVAL_GATE_REASON_TOO_SHORT` (5) | Bad input | Bare `--job` id; distinct goal checklist; imperative feedback; reason of 20+ characters |
+| `UIA_UNAVAILABLE` (3) | No driver venv / comtypes | Step 2 of setup, with consent |
+| `UI_LOCATOR_MISS` (3) | A Gemini label changed | Show the user `candidates` and `override_snippet`; with consent put it in `locators.local.json`, `doctor`, then repeat |
+| `GEMINI_IN_USE` (3) | Fallback D1 needed while the user's Gemini runs | Ask the user to quit their Gemini app, or wait; then repeat |
+| `HOST_BUSY` (3) | Another step, `doctor` or `signin` holds the instance | Wait for it; `app status` |
+| `PLAN_TIMEOUT` / `SAFETY_BLOCKED` (2) | No plan card: prose answer, or filtered | Reshape the prompt as a research task; a filter hit goes to the user |
+| `PLAN_CARD_STALE` (2) | The card on screen is not the reviewed, startable one; nothing was clicked; the plan awaits approval again | Read the plan again with `edit`, or a new job. Never approve blind |
+| `PLAN_CHANGED` / `CONFIRM_MISSING` (2) | Card count or start button differs from the reviewed plan; nothing was clicked; the job is left in `error` | `status`: if a research runs there, `collect` later; else a new job |
+| `RESEARCH_TIMEOUT` / `RESEARCH_STALLED` / `RECOVERY_UNAVAILABLE` / `RESEARCH_NOT_STARTED` / `REPORT_EMPTY` / `ALREADY_STARTED` (2) | The research may still be running or finished | Tell the user; `collect` later (never approve again) |
+| `UNEXPECTED_SURFACE` (3) | A dialog or settings page opened inside the hidden instance | Tell the user; `collect` later; [references/troubleshooting.md](references/troubleshooting.md) |
+| `FOREGROUND_INVARIANT_VIOLATED` (2) | The tool's Gemini took focus or showed a window | Job spent: tell the user; new job only after the cause is known |
+| `FOREGROUND_UNMEASURED` (2) | The R6 tracer could not measure the step | Nothing from it is used; fix the environment (`reason`), then repeat |
+| `JOB_WORKER_RUNNING` (2) | This job's research worker still runs | Wait, or `collect` (it streams the worker); nothing was changed |
+| `CONVERSATION_MISMATCH` (2) | The hidden instance shows another conversation | Nothing was saved; see the rule on one job at a time |
+
+Every code, its exit code and the next step: [references/gates-and-exit-codes.md](references/gates-and-exit-codes.md).
 
 ## References
 
-- [references/prompt-spec.md](references/prompt-spec.md): read before hand-writing `prompt.md`, or when `init` reports missing XML blocks.
-- [references/cli.md](references/cli.md): read when you need an option not shown here (model pinning, Argon, timeouts, `collect --url`, env vars).
-- [references/gates-and-exit-codes.md](references/gates-and-exit-codes.md): read when a code is not in the table above, or for the full recovery steps after `CONVERSATION_MISMATCH` / `REPORT_PROVENANCE_MISSING`.
-- [references/troubleshooting.md](references/troubleshooting.md): read on environment, sign-in, UI, or timeout symptoms.
-- [references/app-mode.md](references/app-mode.md): read only for `--browser app` jobs (desktop app patch, consent, app updates).
-- [references/architecture.md](references/architecture.md): read when debugging the scripts or explaining Chrome mode or the app patch; holds the job directory layout.
+- [references/prompt-spec.md](references/prompt-spec.md): before hand-writing `prompt.md`, or when `init` reports missing XML blocks.
+- [references/cli.md](references/cli.md): every subcommand and option, output fields, models (Argon, 카본), timeouts, `collect --url`, environment variables.
+- [references/gates-and-exit-codes.md](references/gates-and-exit-codes.md): any code not in the table above, and the recovery steps.
+- [references/troubleshooting.md](references/troubleshooting.md): environment, sign-in, locator drift, dialogs, long waits, known limitations.
+- [references/app-mode.md](references/app-mode.md): the host model: hidden desktop, D2 / D1, the four allowed switches, the R6 invariant, closing the instance.
+- [references/architecture.md](references/architecture.md): layers, the job and tool directory layouts, confinement of agy.
 - `references/SKILL.md` is not for you: it is the body of the agy-side skill `local-gemini-deep-research`, which `setup` copies.

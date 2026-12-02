@@ -1,64 +1,167 @@
-# Gates, exit codes, conversation identity and recovery
+# Gates, exit codes, every error code and what to do next
 
-Read this when a command exits non-zero with a code SKILL.md does not cover, or after `CONVERSATION_MISMATCH` / `REPORT_PROVENANCE_MISSING` when you need the exact recovery steps. Thresholds are the constants at the top of `scripts/deep_research.py`.
+Read this when a command exits non-zero with a code SKILL.md does not cover, or for the full recovery after `CONVERSATION_MISMATCH` / `REPORT_PROVENANCE_MISSING`. Thresholds are the constants at the top of `scripts/deep_research.py`.
 
-Every failure prints JSON with `status: "error"`, `exit_code`, `code`, `message`, and often `hint`. Follow the `hint` first.
+Every failure prints JSON with `status: "error"`, `exit_code`, `code`, `message`, often `hint`; relay steps add `relay_result` (with `prompt_sent`, `confirm_clicked`, `details`). Follow the `hint` first. **Report every code to the user in plain words; never work around a gate.**
 
 ## Exit codes
 
-| Exit | Meaning | Codes |
-|---|---|---|
-| 0 | Success, all gates passed | |
-| 2 | Gate rejection or research failure | `PRE_PLAN_GATE_PROMPT_MISSING`, `PRE_PLAN_GATE_GOAL_MISSING`, `APPROVAL_GATE_INVALID_STATE`, `APPROVAL_GATE_NO_PLAN`, `EDIT_INVALID_STATE`, `PLAN_TIMEOUT`, `SAFETY_BLOCKED`, `PLAN_CHANGED`, `CONFIRM_MISSING`, `COLLECT_WOULD_START`, `STREAM_TIMEOUT`, `REPORT_TIMEOUT`, `REPORT_FILE_MISSING`, `REPORT_QUALITY_GATE_FAILED`, `REPORT_STRUCTURE_INVALID`, `CONVERSATION_MISMATCH`, `REPORT_PROVENANCE_MISSING`, `NO_CONVERSATION_URL`, `RELAY_NO_WORKER` (approve / auto: agy's relay wrote neither `relay/started.json` nor `relay/result.json`, so no worker runs; the tracer is stopped and checked first), `JOB_WORKER_RUNNING` |
-| 3 | Runtime, driver, or environment error | `PLAYWRIGHT_MISSING`, `CHROME_NOT_FOUND`, `CHROME_CDP_NOT_READY`, `GEMINI_PAGE_NOT_FOUND`, `UI_SELECTOR_TIMEOUT`, `CDP_NOT_READY`, `ASAR_PATTERN_MISMATCH`, `WORKER_DIED`, `NO_RELAY_RESULT`, `OUTPUT_NOT_CLEARED` (relay: a file already at the staged report path could not be moved aside; the driver was not started), `AGY_TASK_NOT_FOUND` |
-| 4 | Preflight failure | |
-| 5 | Bad arguments or isolation violation | `GIT_REPO_ESCAPE`, `INVALID_JOB_DIR`, `MISSING_JOB`, `JOB_NOT_FOUND`, `EMPTY_PROMPT`, `EMPTY_GOAL`, `EMPTY_FEEDBACK`, `IDENTICAL_PROMPT_AND_GOAL`, `PROMPT_XML_STRUCTURE_INVALID`, `FEEDBACK_INTERROGATIVE_DENIED`, `APPROVAL_GATE_REASON_TOO_SHORT`, `INVALID_EFFORT`, `INVALID_BROWSER`, `INVALID_CONVERSATION_URL`, `CONVERSATION_URL_CONFLICT` |
+| Exit | Meaning |
+|---|---|
+| 0 | Success, all gates passed |
+| 2 | The job or you decide: a gate refused, or Gemini's state is known (no plan, research may still run, wrong conversation) |
+| 3 | Environment, host, UI drift, relay or driver error |
+| 4 | Preflight failure, or `UNSUPPORTED_PLATFORM` |
+| 5 | Bad arguments or isolation violation |
+
+A driver code keeps the driver's exit code (2 for the codes the driver treats as job-level, else 3) through the relay and `deep_research.py`. An unknown option is an argparse usage error (exit 2, no JSON).
 
 ## Gates
 
 | Gate | Enforced at | Check | Codes |
 |---|---|---|---|
-| Job Isolation | every job command | Job directory is not inside a git repository, not the home directory or a drive root | `GIT_REPO_ESCAPE`, `INVALID_JOB_DIR` |
-| Dual-File & XML | `init`, `plan`, `auto`, `compose-prompt` | `prompt.md` and `goal.md` differ after whitespace/case normalization; with `--strict-xml` all 5 XML blocks are present. Local-path references and JSON-only requests are reported as `architecture_warnings`, not rejected | `IDENTICAL_PROMPT_AND_GOAL`, `PROMPT_XML_STRUCTURE_INVALID` |
-| Sensitive keywords | `init`, `plan`, `edit`, `approve` | Substring match of `SENSITIVE_KEYWORDS` against the prompt. **Warning only** (`warnings` in the output and `job.json`); nothing is blocked | |
+| Job Isolation | every job command | Job directory not inside a git repository, not the home directory or a drive root | `GIT_REPO_ESCAPE`, `INVALID_JOB_DIR` |
+| Dual-File & XML | `init`, `plan`, `auto`, `compose-prompt` | `prompt.md` and `goal.md` differ after whitespace/case normalization; with `--strict-xml` all 5 XML blocks present. Local paths and JSON-only requests are `architecture_warnings`, not refusals | `IDENTICAL_PROMPT_AND_GOAL`, `PROMPT_XML_STRUCTURE_INVALID` |
+| Sensitive keywords | `init`, `plan`, `edit`, `approve` | Substring match of `SENSITIVE_KEYWORDS`. **Warning only** (`warnings`) | |
 | Pre-Plan | `plan`, `edit`, `approve` | `prompt.md` and `goal.md` exist and are non-empty | `PRE_PLAN_GATE_PROMPT_MISSING`, `PRE_PLAN_GATE_GOAL_MISSING` |
-| Edit Feedback | `edit` | Feedback has no line ending in `?` and no "why / can you explain / 왜 …인가요" phrasing, unless `--allow-questions` | `FEEDBACK_INTERROGATIVE_DENIED` |
-| Plan Approval | `approve` | Status is `plan_ready` or `plan_revised`, a plan is recorded, `--reason` has at least `MIN_REASON_CHARS` characters | `APPROVAL_GATE_INVALID_STATE`, `APPROVAL_GATE_NO_PLAN`, `APPROVAL_GATE_REASON_TOO_SHORT` |
-| Worker Liveness | `approve`, `auto`, `collect` | The detached worker pid is alive while waiting for `relay/result.json` | `WORKER_DIED` |
+| Edit Feedback | `edit` | No line ending in `?`, no "why / can you explain / 왜 …인가요" phrasing, unless `--allow-questions` | `FEEDBACK_INTERROGATIVE_DENIED` |
+| Plan Approval | `approve` | Status `plan_ready` / `plan_revised`, a plan recorded, `--reason` of at least `MIN_REASON_CHARS` characters | `APPROVAL_GATE_INVALID_STATE`, `APPROVAL_GATE_NO_PLAN`, `APPROVAL_GATE_REASON_TOO_SHORT` |
+| Reviewed card | `approve` (relay probe + driver) | The card on screen is the reviewed one: same conversation, enabled start, same plan-control turn count, no turn after it, no running countdown, the job's own driver state | `CONVERSATION_MISMATCH`, `CONFIRM_MISSING`, `PLAN_CHANGED`, `PLAN_CARD_STALE`, `ALREADY_STARTED` |
+| R6 foreground | every job step, `doctor` | The tool's instance never takes the foreground or shows a window on the user's desktop; the step is measured | `FOREGROUND_INVARIANT_VIOLATED`, `FOREGROUND_UNMEASURED` |
+| Worker liveness | `approve`, `auto`, `collect`, and any step of a job with a detached worker | The worker is alive while waiting; a step never stops a running worker's trace | `WORKER_DIED`, `JOB_WORKER_RUNNING`, `RELAY_NO_WORKER` |
 | Conversation Identity | `plan`, `edit`, `approve`, `auto`, `collect` | See below | `CONVERSATION_MISMATCH`, `REPORT_PROVENANCE_MISSING`, `NO_CONVERSATION_URL`, `INVALID_CONVERSATION_URL`, `CONVERSATION_URL_CONFLICT` |
-| Report Quality | `approve`, `auto`, `collect` | Report has at least `REPORT_MIN_CHARS` characters and a Markdown heading | `REPORT_QUALITY_GATE_FAILED`, `REPORT_STRUCTURE_INVALID` |
-| Report warnings | `approve`, `auto`, `collect` | Accepted reports are flagged, not rejected: `NO_SOURCES` (no source entry or link counted), `REFUSAL_SUSPECTED` (a refusal/error phrase near the top and no sources), `GOAL_CHANGED_SINCE_INIT` (`goal.md` hash differs from the one recorded at `init`). Listed in `report_warnings` of the output, `job.json` and `<out>.meta.json` | |
+| Collect never starts | `collect` | An enabled start button with no research signal after it is a pending plan, not a research | `COLLECT_WOULD_START`, `COLLECT_STARTED_RESEARCH` |
+| Report Quality | `approve`, `auto`, `collect` | At least `REPORT_MIN_CHARS` characters and a Markdown heading | `REPORT_QUALITY_GATE_FAILED`, `REPORT_STRUCTURE_INVALID` |
+| Report warnings | `approve`, `auto`, `collect` | Flagged, never refused: `NO_SOURCES`, `REFUSAL_SUSPECTED` (a refusal or error phrase near the top and no sources), `GOAL_CHANGED_SINCE_INIT`, and the driver's structural checks `empty_report`, `no_heading`, `no_links`, `empty_table_cell` | |
 
-There is no gate on the number of `edit` rounds, and no code checks the report against `goal.md`: both are Claude's job (SKILL.md steps 4 and 7).
+No code counts `edit` rounds, and no code checks the report against `goal.md`: both are your job.
+
+## Every code
+
+"Collect later" means: tell the user, then run `collect` on the same job after a while (in the background). Never approve the job again: its plan state no longer allows it. Before a late `collect`, `status` shows the last relay result (`relay_result_code`). A relay result without a code is reported as `PLAN_FAILED`, `EDIT_FAILED`, `APPROVE_FAILED`, `AUTO_FAILED` or `RESEARCH_FAILED`: show the user the relay logs named in `relay_result`.
+
+### Arguments and isolation (`deep_research.py`, exit 5)
+
+| Code | Meaning | Next |
+|---|---|---|
+| `GIT_REPO_ESCAPE` | Job path inside a git repository | Pass a bare id to `--job` |
+| `INVALID_JOB_DIR` | Job path is the home directory or a drive root | Bare id |
+| `MISSING_JOB` / `JOB_NOT_FOUND` | No `--job`, or no such job | Check the id (`init` first) |
+| `INVALID_JOB_STATE` | `job.json` missing or corrupted | Start a new job |
+| `INPUT_FILE_NOT_FOUND` | A `--*-file` does not exist | Fix the path |
+| `EMPTY_PROMPT` / `EMPTY_GOAL` / `EMPTY_FEEDBACK` | Empty input | Write the text |
+| `IDENTICAL_PROMPT_AND_GOAL` | Same text for prompt and goal | Rewrite `goal.md` as a checklist |
+| `PROMPT_XML_STRUCTURE_INVALID` | `--strict-xml` and a block is missing (`missing_xml_tags`) | Add the blocks (prompt-spec.md) |
+| `FEEDBACK_INTERROGATIVE_DENIED` | Edit feedback asks a question | Restate as Add / Remove / Reorder / Pin |
+| `APPROVAL_GATE_REASON_TOO_SHORT` | `--reason` under 20 characters (also `auto`) | Map plan items to goal items |
+| `INVALID_EFFORT` | Unknown `--agy-effort` | `low`, `medium`, `high` |
+| `INVALID_CONVERSATION_URL` | `collect --url` is not `https://gemini.google.com/app/<id>` | Pass the conversation url |
+| `CONVERSATION_URL_CONFLICT` | `--url` differs from the job's conversation, or another job owns it | Collect the owning job; a job's conversation never changes |
+
+### Job state (`deep_research.py`, exit 2 unless noted)
+
+| Code | Meaning | Next |
+|---|---|---|
+| `PRE_PLAN_GATE_PROMPT_MISSING` / `PRE_PLAN_GATE_GOAL_MISSING` | `prompt.md` / `goal.md` missing or empty | `init` again |
+| `EDIT_INVALID_STATE` | `edit` outside `plan_ready` / `plan_revised` | `status`; a new plan or job |
+| `APPROVAL_GATE_INVALID_STATE` / `APPROVAL_GATE_NO_PLAN` | `approve` outside a reviewed plan state | `status`. After an approve that ran, collect later |
+| `NO_CONVERSATION_URL` | The job has no recorded conversation (only `init`, or a failed `plan`) | `plan`. A research that exists in the app: `collect --url` binds it once |
+| `LEGACY_BROWSER_MODE` | A job of a removed browser mode (output shows `out_path`, `out_exists`) | Start a new job with the same prompt and goal |
+| `JOB_WORKER_RUNNING` | This job's detached worker (`worker_pid`) is still running; nothing was changed | Wait, or `collect` (it streams the running worker) |
+| `JOB_WORKER_RUNNING` with `worker_pid: null` | A worker may run with no recorded pid: agy left only `relay/<step>_worker.log`, or `started.json` is unreadable. The job is `running`, its tracer keeps running until the worker writes this step's result or the tracer's time limit ends | Tell the user. Later `collect` finalizes the report if that worker wrote one; if it keeps refusing once no worker runs, start a new job (a new `collect --url` of that conversation is refused while this job owns it, `CONVERSATION_URL_CONFLICT`) |
+| `RELAY_NO_WORKER` | `approve` / `auto`: agy's relay wrote neither `relay/started.json` nor `relay/result.json` (`agy_rc` is agy's exit code). Nothing from the step is used; the tracer was stopped and checked | `status`; check agy (`preflight`). The job is in `error`: `plan` again or start a new job |
+| `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker's result | `status`, then collect later |
+| `WORKER_DIED` (3) | The worker exited without a result | Collect later (it re-attaches to the job's own conversation) |
+| `NO_RELAY_RESULT` (3) | agy wrote no `relay/result.json` (`agy_rc`) | `preflight` (agy signed in?); repeat the step once |
+| `AGY_TASK_NOT_FOUND` (3) | `agy-delegate` is not next to this skill | Install `agy-delegate`, or set `AGY_TASK` |
+| `REPORT_FILE_MISSING` | A completed result without the staged report; set aside | `collect` again |
+| `REPORT_QUALITY_GATE_FAILED` / `REPORT_STRUCTURE_INVALID` | Report under 400 characters, or no Markdown heading | Show the user `relay/report_<seq>.md`; a new job with a fixed prompt |
+| `FOREGROUND_INVARIANT_VIOLATED` | R6 violated in this step, or in an earlier step found now (`driver_code`) | The job is spent; tell the user; new job only after the cause is known (app-mode.md, "R6") |
+| `FOREGROUND_UNMEASURED` | The R6 tracer did not measure the step (`foreground_invariant.reason`) | Nothing from the step is used. Fix the cause (Windows, `LOCALAPPDATA` set, `scripts/fg_tracer.py` present and startable); repeat the step (a repeated `plan` makes a new conversation; after `approve` / `auto`, collect later) |
+
+### Setup, doctor, signin, app (`deep_research.py`)
+
+| Code | Exit | Meaning | Next |
+|---|---|---|---|
+| `UNSUPPORTED_PLATFORM` | 4 | Not Windows | Stop |
+| `UIA_UNAVAILABLE` | 4 in `preflight`, else 3 | No driver venv / pinned comtypes (`setup_command`), or comtypes cannot load in the Python that runs the driver | With consent `setup --with-venv`; in a job step see troubleshooting.md, "Known limitations" |
+| `APP_NOT_INSTALLED` | 4 in `preflight`, else 3 | No Gemini stub or `app-<version>` folder | The user installs the Gemini desktop app |
+| `UIA_SETUP_FAILED` | 3 | venv creation or the hash-pinned install failed (`failed`, `exit_code`) | Show the user; no other install route |
+| `BUNDLED_SCRIPT_MISSING` | 3 | This skill's copy is incomplete | Restore the skill files |
+| `NOT_SIGNED_IN` | 2 | `signin` saw no sign-in before the window closed or the timeout | Ask the user, run `signin` again |
+| `APP_CLOSE_INCOMPLETE` | 3 | `app close` left instances (`remaining`) | `app status`; tell the user |
+| `HOST_BUSY`, `GEMINI_IN_USE`, `HOST_START_TIMEOUT`, `HOST_DESKTOP_LOST`, `UI_LOCATOR_MISS` | 3 | As in the driver table below | |
+
+### Relay (`relay_step.py`)
+
+| Code | Exit | Meaning | Next |
+|---|---|---|---|
+| `CONFIRM_MISSING` | 2 | `approve`: no enabled `연구 시작` on the job's conversation (countdown fired, research started, or another card); nothing clicked | `status`; collect later if a research runs, else a new job |
+| `PLAN_CHANGED` | 2 | `approve`: the plan-control turn count or url differs from the reviewed one; nothing clicked. The job is left in `error`, so `edit` and `approve` are refused (the relay's hint to read the plan again does not apply) | `status`; a new job |
+| `COLLECT_WOULD_START` | 2 | `collect` found a pending plan, not a research | `approve` it (after review) or `edit`; `collect` never starts one |
+| `COLLECT_STARTED_RESEARCH` | 2 | A `collect` run clicked a start (a card rendered between probe and run) | Tell the user a research started unapproved; collect later |
+| `COLLECT_PROBE_FAILED` | 3 | The read-only probe before `collect` failed (`probe.error`) | Fix the environment the error names; collect again |
+| `PROBE_FAILED` | 3 | A `probe` request failed | Same |
+| `STEP_ALREADY_ACTED` | 2 | The same request already typed or clicked; not run again | Report; decide from `status` |
+| `PAGE_TIMEOUT_AFTER_SEND` | 2 | An older driver timed out after the prompt or feedback went in | Never repeat that request; `status` |
+| `NO_PLAN_PAYLOAD` / `MARKER_INCOMPLETE` | 2 / 3 | The driver ended without a (complete) plan block | Show the stdout log path; a new `plan` |
+| `REPORT_EMPTY` | 2 | The extracted report has under 400 characters (or the driver's own `REPORT_EMPTY`, below) | Collect later |
+| `OUTPUT_NOT_CLEARED` | 3 | A file already at the staged report path could not be moved aside (to `relay/preexisting_<seq>.report.md`); the driver was not started | Report it. Nothing ran in Gemini. After `collect`: collect again once the file is gone. After `approve` / `auto` the job is `error`: `plan` again or a new job |
+| `DEADLINE` | 3 | The relay killed the driver at its deadline | A plan step: a new `plan`; a research: collect later |
+| `DRIVER_CRASH` / `DRIVER_ARGS_REJECTED` / `DRIVER_TOO_OLD` / `DRIVER_NOT_FOUND` / `CMDLINE_TOO_LONG` | 3 | The driver copy is broken, old or missing, or rejected its arguments | `setup`, `preflight` until `in_sync`; then repeat |
+| `BAD_REQUEST` / `PROMPT_TOO_LONG` | 5 | Malformed `relay/request.json`, or text too long for an old driver | `setup`; report |
+| `UIA_DRIVER_NOT_IMPLEMENTED`, `GEMINI_PAGE_NOT_FOUND`, `UI_SELECTOR_TIMEOUT`, `NO_CONFIRM_BUTTON`, `REPORT_TIMEOUT`, `DRIVER_STDIN_WAIT` | 2 / 3 | Text patterns of an outdated driver copy | `setup` until `preflight` shows `in_sync`; then repeat |
+
+### Driver (`run_deep_research.py`, `steps.py`, `gemini_host.py`, `locators.py`)
+
+| Code | Exit | Meaning | Next |
+|---|---|---|---|
+| `GEMINI_IN_USE` | 3 | D1 is needed (D2 blocked, or the job is pinned to D1) and a Gemini process of the user runs; nothing touched | Ask the user to quit their Gemini app, or wait; then repeat |
+| `HOST_BUSY` | 3 | Another step, `doctor`, `signin` or `app close` holds the host lock, or the dedicated profile runs outside the hidden desktop (a `signin` window) | Wait for it to end (`app status`); finish or close the `signin` window |
+| `HOST_MODE_UNAVAILABLE` | 2 | The job's pinned mode cannot be had, or the running instance has the other mode | Start a new job (never a mode switch inside a job) |
+| `DRIVER_STATE_MISMATCH` | 3 | `job.json`, `relay/driver_state.json` and `host.json` disagree on the mode | Start a new job |
+| `HOST_START_TIMEOUT` | 3 | Gemini did not start within 60 seconds | Repeat once; then `doctor` |
+| `HOST_DESKTOP_LOST` | 3 | The tool's instance or its hidden desktop vanished mid-step | Tell the user; `app status`. The job's conversation can no longer be reached by this skill |
+| `HOST_REFUSED` | 3 | A refusal by the host guard (e.g. a target under the app folder) | Report |
+| `DEADLINE_TOO_SHORT` | 3 | `--deadline` / `--timeout` leaves too little for the step's own waits | Use the defaults |
+| `UIA_UNAVAILABLE` | 3 | comtypes cannot load where the driver runs | troubleshooting.md, "Known limitations" |
+| `UI_LOCATOR_MISS` | 3 | A label was not found as expected (`details`: `locator`, `candidates`, `override_snippet`, `hint`) | troubleshooting.md, "Locator drift"; check `prompt_sent` before repeating a `plan` |
+| `LOCATOR_CONFIG_ERROR` | 3 | `locators.local.json` is invalid (only `version` and `locators` are allowed) | With consent fix or remove the override |
+| `UI_ACTION_FAILED` / `UI_TIMEOUT` / `UIA_BACKEND_ERROR` / `DRIVER_ERROR` | 3 | A UI action or read failed, or a driver bug (`details`) | Report; `doctor`. After `approve` a failed start click may have landed: collect later |
+| `INPUT_NOT_EMPTY` / `PROMPT_READBACK_MISMATCH` / `SEND_NOT_AVAILABLE` | 2 / 2 / 3 | The prompt box was not empty, the typed text did not read back, or no send button; nothing sent | Repeat `plan` once; then `doctor` |
+| `MODEL_NOT_AVAILABLE` / `MODEL_AMBIGUOUS` / `MODEL_NOT_SELECTED` | 2 | The requested model or thinking level is not in the menu (`details.available`), matches several, or did not stick | Show the user the menu names; a new job with another `--gemini-model` |
+| `DEEP_RESEARCH_TOGGLE_NOT_FOUND` | 3 | Deep Research could not be switched on (the relay already retried once: `retried`) | `doctor`; the account may lack Deep Research |
+| `SAFETY_BLOCKED` | 2 | Gemini's filter refused the prompt | Tell the user; agree on wording; a new job |
+| `GEMINI_ERROR_RESPONSE` | 2 | Gemini answered with an error. In `approve` (after the click): a research may have started | plan / edit: repeat later or a new job. approve: collect later |
+| `PLAN_TIMEOUT` | 2 | No plan card in time (prose answer, or slow); `details.stop_invoked` | Reshape the prompt as a research task; if Gemini was still generating, a larger `--deadline` |
+| `NO_PLAN_CARD` / `PLAN_CARD_COUNT_MISMATCH` / `PLAN_CARD_UNRECOGNISED` | 2 / 2 / 3 | No card, several new cards, or an internal card guard | `status`; a new job |
+| `COUNTDOWN_NOT_CANCELLED` | 2 | The plan card's auto-start countdown could not be verified as cancelled; the plan is not delivered (`details.stop_invoked`) | Tell the user a research may start unreviewed; `status`; a new job |
+| `UNREVIEWED_START` | 2 | A research started without review; the driver stopped it (`details.stopped`) | Tell the user quota may have been used; a new job |
+| `ALREADY_STARTED` | 2 | `edit` / `approve`: a research already runs or ran in the conversation; nothing clicked. `details.signal: "user_query_after_card"`: a user turn follows the card | `status`; if a research runs there, collect later; else a new job |
+| `PLAN_CARD_STALE` | 2 | `approve`: the newest card is not the reviewed, startable one; nothing clicked. `details.reason`: `turn_after_card`, `newest_card_not_startable`, `card_count`, `countdown_running`, `no_reviewed_state` | The plan is back to awaiting approval: read it again with `edit`, or a new job. Never approve blind. In `auto`: a new job |
+| `RESEARCH_NOT_STARTED` | 2 | `approve`: one click, no progress signal within 60 seconds | Collect later |
+| `RESEARCH_TIMEOUT` | 2 | The research wait reached its cap (`--timeout`) | Collect later (optionally with a larger `--timeout`) |
+| `RESEARCH_STALLED` | 2 | No progress for `stall_s` (3600 s) after the one recovery, or the recovery failed | Collect later: the research may still finish on Gemini's side |
+| `RECOVERY_UNAVAILABLE` | 2 | No progress for `stall_s` and the job's return link is not visible; nothing was refreshed | Collect later |
+| `REPORT_EMPTY` | 2 | Completion no longer holds, no report panel, or nothing rendered (`details.reason`); nothing written | Collect later |
+| `UNEXPECTED_SURFACE` | 3 | A document outside the allowed surfaces (a crash-report dialog, a settings page) appeared in the instance, or the page's privacy structure was unreadable; nothing more was clicked | troubleshooting.md, "Dialogs in the hidden instance". During a research: collect later |
+| `CONVERSATION_MISMATCH` | 2 | The instance does not show the job's conversation (another job, `app close`, a new chat) or the url changed mid-step | Below |
+
+Every step that ends in `approve`, `collect` or `auto` still carries the research meta (`host_mode`, `switches`, `longest_no_change_s`, `recoveries`, `research_completion_verified: false`) in its output, failures included.
 
 ## Conversation Identity Gate
 
-The Gemini app has one page that every driver shares, so another job or the user can move it at any time.
-
-- The driver binds the step's conversation (`/app/<id>`). A new chat owns only the conversation whose single user query is its own prompt.
-- The page url is re-checked before and after every poll and the extraction, and the report panel title must match the conversation's research chip.
-- The relay accepts a report only when the driver printed `[REPORT_PROVENANCE]` right before the report block, and `deep_research.py` only when that provenance names the conversation in `job.json`. The report is written to the staging file `relay/report_<seq>.md` and copied to `--out` / `report.md` only after this.
-- Two jobs never share a conversation: `plan`, `auto` and `collect --url` refuse one that another job's `job.json` names. `edit` / `approve` / `collect` never fall back to whatever conversation is open.
-- An `auto` job records its conversation as soon as its new chat is verified (`relay/conversation.json`), so `collect` still reaches the research after `REPORT_TIMEOUT`, `STREAM_TIMEOUT` or `WORKER_DIED`.
-
-**One job drives the app at a time.** A second job's `plan` / `approve` / `collect` moves the shared page; the gate turns that into a refusal instead of a wrong report, and the refused job then needs a later `collect`. Never run `collect` while a detached `approve` worker is alive (two CDP clients can force a navigation, `DRIVER_CRASH`).
-
-Limitation: the report panel is matched by research title. Two concurrent researches with the same title cannot be told apart on the panel (the url checks still apply).
+- The driver binds the step's conversation (`/app/<id>`, exact url). A new chat owns only the conversation whose single user query is its own prompt.
+- Every read re-checks the url; a report counts only with the driver's `[REPORT_PROVENANCE]` line naming the job's conversation, printed right before the report block. The report goes to the staging file `relay/report_<seq>.md` and reaches `--out` / `report.md` only after this.
+- Two jobs never share a conversation: `plan`, `auto` and `collect --url` refuse one that another job's `job.json` names.
+- An `auto` job records its conversation as soon as its new chat is bound (`relay/conversation.json`), so `collect` still reaches the research after `RESEARCH_TIMEOUT`, `STREAM_TIMEOUT` or `WORKER_DIED`.
+- No step navigates to a conversation (app-mode.md, "Lifetime"). One job drives the instance at a time.
 
 ### Recovery after `CONVERSATION_MISMATCH` or `REPORT_PROVENANCE_MISSING`
 
 1. Nothing was saved to the job or to `--out`; an earlier accepted report is untouched. The refused result, staged report and progress are kept as `relay/rejected_<seq>.*` and listed in `job.json` `rejections`.
-2. Wait until no other job is driving the app (`status` of the other job). For `REPORT_PROVENANCE_MISSING` run `setup` first: the agy-side script copy is older than this skill.
-3. After `approve` / `auto` / `collect`: run `collect` on the same job, without `--url`. It navigates to the job's own conversation.
-4. An `approve` refused before the start click leaves the plan at `plan_ready` / `plan_revised`: approve again. (After `approve --no-wait`, the next `collect` reports the refusal and restores that state.)
-5. A `plan` or `edit` refused before anything was typed: repeat the step. An `edit` refused after the feedback was typed (`prompt_sent: true`) leaves the job in `error`: look at the conversation in the app and start a new job if the plan changed.
+2. `REPORT_PROVENANCE_MISSING`: the agy-side driver copy is older than this skill: `setup` (then `preflight` shows `in_sync`), then `collect`.
+3. `CONVERSATION_MISMATCH` while no other job ran (the url changed, a transient read): repeat the refused step once (`approve` refused before its click leaves the plan awaiting approval; `edit` with `prompt_sent: false` leaves the reviewed plan unchanged).
+4. `CONVERSATION_MISMATCH` because another job's `plan` or `app close` replaced the conversation: this job cannot be continued by the skill. Tell the user; the conversation stays in the account's Gemini history (the `url`). A new job starts over.
 
-A refused re-`collect` of a completed job keeps the job `completed` with its accepted report. Re-running `init` on an existing job id moves the old `relay/` to `relay.prev-<time>`, so nothing from the earlier generation passes as the new one's.
-
-### Other identity codes
-
-| Code | Cause | Fix |
-|---|---|---|
-| `NO_CONVERSATION_URL` | The job only ran `init`, or `plan` failed before a conversation was verified | Run `plan`. If the research already exists in the app, `collect --url https://gemini.google.com/app/<id>` binds it once |
-| `CONVERSATION_URL_CONFLICT` | `collect --url` names a conversation other than the job's, or one another job owns | Collect the job that owns it, or start a new job |
-| `INVALID_CONVERSATION_URL` | `--url` is not a `gemini.google.com/app/<id>` url | Pass the conversation url from the app |
+A refused re-`collect` of a completed job keeps the job `completed` with its accepted report.

@@ -200,7 +200,7 @@ Claude Code
 - `setup`: venv 생성 + `comtypes==1.4.11` 설치(사용자 확인 후), agy 쪽 스킬 파일 복사.
 - `doctor [--snapshot]`: 쿼터 0, 읽기 전용. 로케이터별 해석 결과, 인스턴스, 바인딩 가능 여부, 포그라운드 불변식. 보이는 창에서 열려 있는 사용자의 대화를 읽지 않도록 숨은 인스턴스만 대상으로 한다.
 - `signin`, `app status|close`, `plan/edit/approve/collect --show`(디버그).
-- 새 코드: `UI_LOCATOR_MISS`, `MODEL_NOT_AVAILABLE`, `UNREVIEWED_START`, `COUNTDOWN_NOT_CANCELLED`, `PROMPT_READBACK_MISMATCH`, `INPUT_NOT_EMPTY`, `UNEXPECTED_SURFACE`, `GEMINI_IN_USE`, `NOT_SIGNED_IN`, `UIA_UNAVAILABLE`, `UNSUPPORTED_PLATFORM`, `LEGACY_BROWSER_MODE`. 후퇴 사유 `profile_switch_ignored`는 결과 필드(오류 아님).
+- 새 코드: `UI_LOCATOR_MISS`, `MODEL_NOT_AVAILABLE`, `UNREVIEWED_START`, `COUNTDOWN_NOT_CANCELLED`, `PROMPT_READBACK_MISMATCH`, `INPUT_NOT_EMPTY`, `UNEXPECTED_SURFACE`, `GEMINI_IN_USE`, `NOT_SIGNED_IN`, `UIA_UNAVAILABLE`, `UNSUPPORTED_PLATFORM`, `LEGACY_BROWSER_MODE`. 후퇴 사유 `data_dir_switch_ignored`는 결과 필드(오류 아님, `doctor`의 `host_reason`).
 - 유지: `CONVERSATION_MISMATCH`, `REPORT_PROVENANCE_MISSING`, `SAFETY_BLOCKED`, `PLAN_TIMEOUT`, `REPORT_TIMEOUT`, `NO_CONFIRM_BUTTON`, `COLLECT_WOULD_START`, `DEEP_RESEARCH_TOGGLE_NOT_FOUND`, `STEP_ALREADY_ACTED` 등 게이트 코드.
 
 ## 16. 테스트
@@ -256,7 +256,7 @@ Claude Code
 9. **복구 통일**: §11-10의 단순 새로고침을 §11-12(새로고침 + 전체 URL 정확 일치 재진입, 사이드바 지연 로드 15초 재시도)로 바꾼다. 재진입 링크는 `https://gemini.google.com/app/<id>` 정확 일치만, Hyperlink 대상은 gemini.google.com만 허용한다(F2, S7).
 10. **장애**: 단계 중 앱 소실은 `APP_RESTARTED`(전송 전이면 재시도, 후면 job error). `HOST_DESKTOP_LOST`. COM 호출은 작업 스레드 + 타임아웃. REPORT_TIMEOUT이어도 인스턴스를 닫지 않는다. 시간 측정은 단조 시계(F8, F9, F12, F14, F15).
 11. **R6 강화**: `--show`는 signin·doctor 전용이다. 우리 인스턴스가 기본 데스크톱 포그라운드가 되면 단계 실패. 분리 작업자 동안 계측 프로세스를 유지하고, 작업자가 끝나면 함께 종료한다(S6, F18, B3).
-12. **confinement 강화**: `job.json`·`relay/foreground.jsonl`을 deep-research 보호 목록에 추가한다(S5-3, 사실 확인). X2-B-2 이후 deep-research 모드는 `relay/` 아래의 모든 쓰기를 거부한다(`relay/report_<seq>.md`, `relay/conversation.json`, `relay/progress.jsonl` 포함). relay_step은 드라이버 시작 전에 출력 경로의 기존 파일을 치우고, approve·collect·auto는 agy 실행 전에 그 seq의 staged report를 지운다. venv는 `-I`/`-s -E`로 실행하고 `comtypes`는 `--require-hashes`로 설치한다. 앱 실행 환경에서 `NODE_*`/`ELECTRON_*`를 제거한다(S9, S11).
+12. **confinement 강화**: `job.json`·`relay/foreground.jsonl`을 deep-research 보호 목록에 추가한다(S5-3, 사실 확인). 구현된 보호 목록(`confine_hook.is_protected_file`, deep-research 모드, `rule: "protected"`): `job.json`, `prompt.md`, `goal.md`, `feedback_*.md`, **`relay/` 아래의 모든 경로**(`relay/request.json`, `relay/result.json`, `relay/started.json`, `relay/foreground.jsonl`, `relay/fg_*`, `relay/driver_state.json`, `relay/report_<seq>.md`, `relay/conversation.json`, `relay/progress.jsonl`, 릴레이 로그 포함, X2-B-2), 모드와 무관하게 `.agents/`·`.agy_task/`, 그리고 작업 폴더 안의 실행·스크립트·로드 가능 확장자 파일, Python 산출물(`.py` 등, `__pycache__`, `pyvenv.cfg`), `python`/`python3`/`py` 이름의 파일. 셸은 `INTERP [FLAGS] <dr_dir>\scripts\relay_step.py --job <workdir>` 한 형태만(`--worker` 없음). relay_step은 드라이버 시작 전에 출력 경로의 기존 파일을 치우고, approve·collect·auto는 agy 실행 전에 그 seq의 staged report를 지운다. venv는 `-I`/`-s -E`로 실행하고 `comtypes`는 `--require-hashes`로 설치한다. 앱 실행 환경에서 `NODE_*`/`ELECTRON_*`를 제거한다(S9, S11).
 13. **보고서 완전성**: 완료 = 완료 신호 + 길이 2회 안정 + 복구 후 재판독 일치. 여기에 구조 검사(제목·출처 링크·표 행 일관성)를 더한다. 클립보드 교차 확인은 기본 꺼짐 + 사용자 확인 + 클립보드 기록 제외(F17, F23, S8). R3의 "복사 경로 교차 확인"을 구조 검사로 대체할지는 G3 결정.
 14. **doctor 한계 명시**: 무쿼터 doctor는 지금 화면에서 확인 가능한 로케이터만 검증한다. 나머지는 마지막 성공 실행의 해석 기록과 비교해 표시한다(U8, F7).
 
@@ -345,3 +345,31 @@ Claude Code
 - 보고서 트리: 336노드, 스냅샷 59ms. Table(role grid) → DataItem(row) → DataItem(columnheader/cell). **셀 텍스트는 잎 DataItem의 Name에 있고 Text 자식이 없다.**
 - report_md 규칙: (1) 범위는 보고서 패널(완료 턴 이후의 보고서 영역)로 한정하고 채팅 턴(계획 카드 등)은 넣지 않는다. (2) 한 블록 안의 연속 Text 런은 구분자 없이 잇는다(인라인 코드·강조·인용 표시에서 런이 쪼개짐; 스파이크 변환기는 이를 별도 문단으로 내서 틀렸다). (3) 제목은 HeadingLevel, 표는 GFM, 링크는 http(s) Value가 있는 Hyperlink만 `[text](url)`. 실측 결과: 제목 7, 표 1(8행×4열), 인용 링크 33.
 - S8 픽스처는 `spike\live_s8.json`(허용 영역만 기록)에서 만든다. 스크럽 후 대화 URL·계정 문자열 0건을 검사로 확인하고 커밋한다. 보고서 본문은 공개 주제라 허용된다.
+
+## 24. M3 이후 현재 상태 (2026-12-02, 문서 재작성 시점)
+
+코드는 이 마일스톤에서 확정이다. 문서(SKILL.md, references, README, agy-delegate의 deep-research 부분)는 이 상태에 맞췄다. 앞 절과 충돌하면 이 절이 현재 구현을 말한다.
+
+- **probe 계약**: 드라이버 `--step probe`는 `{"start_enabled": bool, "plan_cards": int, "research_started": bool, "url": str}` 한 줄을 낸다. `plan_cards`는 plan-control 턴 수(plan/edit 결과 `cards`, approve `expect_cards`와 같은 셈). `research_started` = 최신 plan-control 턴 뒤의 연구 신호(상태 문구, 생각 단계 제목, 완료 문구). 릴레이는 필드가 없으면 false로 읽고, `collect`의 `COLLECT_WOULD_START`는 시작 버튼 활성 **그리고** `research_started` false일 때만 낸다. approve의 게이트는 버튼만 본다.
+- **완료 후 plan_start(S8)**: S8 라이브 트리에서 연구가 끝난 뒤에도 계획 카드의 `연구 시작`이 남아 있었다. Invoke 이후 그 버튼의 활성 상태는 측정되지 않았다. 그래서 probe·collect는 버튼만으로 연구 여부를 판정하지 않는다.
+- **B-13 편차(§20.10)**: `doctor`, `signin`, `app close`의 COM 호출에는 아직 작업 스레드 + 타임아웃이 없다. 멈춘 UIA 호출은 명령을 멈춘다.
+- **WMI 생성 창**: WMI 경로로 띄운 워커가 `<step>_worker.log`가 생기기 직전 순간에 시작되면 감지되지 않는다(`RELAY_NO_WORKER`로 보고되지만 워커가 계측 없이 돌 수 있다).
+
+### 24.1 라이브 확인 목록 (첫 승인된 라이브 doctor / E2E 때 확인)
+- handoff §6의 항목: 패턴별 `GetCurrentPattern` + `QueryInterface`, 캐시된 RuntimeId 형태, `COMError`의 hresult(`args[0]`), Win32 구조체 레이아웃과 class-60 명령줄 읽기, 다른 곳에서 comtypes를 import한 뒤 데스크톱마다 새 스레드에서의 UIA, 메뉴 종료 항목이 실제로 광고하는 패턴, 분리 실행 tracer가 창을 열거나 포커스를 가져가지 않는지, 초당 인스턴스 조회 비용.
+- 연구 중·후 `plan_start`의 활성 상태.
+- `plan_edit`이 진행 중인 카운트다운을 멈추는지.
+- 새로고침·새 채팅 중 잠깐 비거나 `about:blank`인 문서.
+- `파일 → 종료` 뒤 D1 프로세스 트리의 수명.
+- D2 보조 프로세스가 `--user-data-dir`를 갖는지.
+- `CloseDesktop` 결과.
+- 실제 시스템에서 생성 시각으로 확인한 tracer 종료(kill).
+- 진행 중인 연구의 카드에 `plan_cancel_countdown`과 일치하는 `취소`가 보이는지.
+- 라이브 보고서 트리의 턴 AutomationId.
+
+### 24.2 구현과 다른 점 (문서 재작성 때 보고, 미해결)
+- §8: 릴레이는 드라이버를 venv 인터프리터가 아니라 자기 인터프리터(agy가 부르는 `python`)로 실행한다. `deep_research.py`는 `request.json`에 `python`을 넣지 않는다. venv로 다시 실행하는 것은 `doctor`·`signin`·`app close`뿐이다. 그 Python에 comtypes가 없으면 모든 job 단계가 `UIA_UNAVAILABLE`이다.
+- §7: `collect`가 job 종료 때 인스턴스를 닫는 동작과 `--keep-app`은 없다. 인스턴스는 `app close`로만 닫힌다(`doctor`는 자기가 띄운 것만 닫는다).
+- §7: job 단계의 `ensure`는 로그인 여부를 확인하지 않는다(`NOT_SIGNED_IN`은 `signin`만 낸다). 로그아웃 상태는 로케이터 실패 등으로 나타난다.
+- §15·§20.11: `--show`를 받는 명령이 없다. `signin`은 항상 보이게 띄우고 `doctor`는 항상 숨은 데스크톱이다. 드라이버는 `--show`를 무시한다.
+- 대화 재진입: probe·edit·approve·collect는 대화로 이동하지 않는다(정확한 URL 바인딩만). 숨은 인스턴스가 다른 대화를 보이면(다른 job의 plan, `app close`) 그 job은 더 진행할 수 없다. 대기 중 정지 복구 1회만 사이드바 링크로 돌아간다.

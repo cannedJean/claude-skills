@@ -1,28 +1,95 @@
 # Troubleshooting
 
-Read this when a step fails with an environment, UI, or timeout symptom. Gate rejections and conversation-identity recovery are in gates-and-exit-codes.md.
+Read this when a step fails with an environment, sign-in, UI, dialog or long-wait symptom, or to learn the known limitations. The meaning and next step of every code are in gates-and-exit-codes.md; the host model is in app-mode.md.
+
+## Setup and environment
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `preflight` exits 4 | agy missing or signed out, playwright missing, or bundled files missing | Read `checks` in the output. `python -m pip install --user playwright` for playwright; `agy_task.py preflight` for agy |
-| `sync_status` is `out_of_sync` / `missing_target` | The agy-side copy of the relay scripts differs from this skill | `python scripts/deep_research.py setup` |
-| `CHROME_NOT_FOUND` | Chrome mode, but no chrome.exe | The user installs Google Chrome, or set `GEMINI_DR_CHROME_PATH`; app mode is the alternative (app-mode.md) |
-| `CHROME_CDP_NOT_READY` | A window of the dedicated profile was opened without the debugging port (for example by hand), so a second launch cannot add it | Ask the user to close every window of that profile, then repeat the step |
-| `GEMINI_PAGE_NOT_FOUND` / `UI_SELECTOR_TIMEOUT` in Chrome mode | The Chrome profile is not signed in to Google, or the account has no Deep Research | Ask the user to sign in in the opened window (`python scripts/chrome_launcher.py` reopens it). Never sign in for them |
-| The Chrome window was closed between steps | | Nothing to do: the next step (and the relay's probe before `approve` / `collect`) reopens it |
-| `CDP_NOT_READY` / `CDP_CONNECT_FAILED` (app mode) | The app is not running with the debugging port | `python scripts/patch_gemini_app.py --check`. If `patched` is false, get the user's consent (app-mode.md) before anything else |
-| `ASAR_PATTERN_MISMATCH`, or preflight `patch.pattern_match: false` | An app update changed the guard statement the patch looks for. After a step the app is stopped and not relaunched | Tell the user (and to start Gemini by hand if a step already ran). `python scripts/patch_gemini_app.py --dry-run` prints `context_snippets`: the code around `"security"`, `isPackaged` and `.app.exit(1)`, so the new shape is visible without unpacking the archive. Fixing it means a human edits `SECURITY_GUARD_RE` and adds the new identifiers as a case in `scripts/tests/test_patch_pattern.py`. Do not retry and do not loosen the regex on your own |
-| preflight `patch.update_needs_repatch: true` | The app updated since the last patch (`last_patched_version` → `app_version`); the new `app-<version>` directory is stock | Get consent again (app-mode.md). The next step re-patches |
-| `GEMINI_PAGE_NOT_FOUND` / `UI_SELECTOR_TIMEOUT` in app mode | The app is not signed in to a Google account | Ask the user to sign in: with their consent run `python scripts/patch_gemini_app.py --show` so the window is visible. Never sign in for them |
-| `PLAN_TIMEOUT` | Gemini answered with prose or a clarifying question instead of a plan card, or was slow past the deadline | Make the prompt a multi-dimensional research task (prompt-spec.md), not a lookup or a question. The message says how long it waited; if Gemini was still generating, repeat with a larger `--deadline` |
-| `SAFETY_BLOCKED` | Gemini's content filter refused the prompt | Tell the user; agree on new wording with them, then start a new job. Do not silently change the topic |
-| `PLAN_CHANGED` / `CONFIRM_MISSING` on `approve` | The plan card count differs from what was reviewed, or the start button is gone | Open the conversation url from `status`. If the plan changed, review it again in a new job |
-| `COLLECT_WOULD_START` | `collect` found a plan that was never approved | Run `approve`; `collect` never starts a research |
-| `STREAM_TIMEOUT` / `REPORT_TIMEOUT` | The research outlived `--timeout` | It keeps running in the app. `status`, then `collect` later |
-| `WORKER_DIED` | The detached worker exited without a result | `collect` re-attaches through the job's recorded conversation |
-| `--effort is not supported for model` from agy | A raw friendly model name reached `agy.exe` | Pass the model through `deep_research.py` (it normalizes), or use the slug `gemini-3.8-flash` |
-| Log shows `[MODEL_OBSERVED] … Warning` / composer shows `Flash` after `approve` or `collect` | A page reload reset the composer; the model was locked at plan time | No action. The model is applied only in `plan` / `auto` |
-| Mode button reads a lower thinking level than requested | The app folds the thinking level into the model-mode menu | The driver switches it through the menu and logs `Switched thinking level to: …` or `WARNING: thinking level is …`. Check the plan log for one of the two lines |
-| Log says `no thinking level offered`, or the Argon button reads only `Argon` | Some modes show no level on the button | The driver reads the checked menu item (log line ends with `(menu)`). To request a level with `--gemini-model argon`, set `GEMINI_DR_THINKING` on every command |
-| Port conflict on the CDP port | Another process holds it | Set `GEMINI_CDP_PORT` for every command, including the patcher |
-| The user wants the app back to stock | | `python scripts/patch_gemini_app.py --restore` copies `app.asar.bak` back. The skill stops working until the app is patched again |
+| `preflight` exits 4 | Read `codes` and `checks` | `UNSUPPORTED_PLATFORM`: stop (Windows only). `UIA_UNAVAILABLE` (`checks.uia`): with the user's consent `setup --with-venv`. `APP_NOT_INSTALLED` (`checks.app`): the user installs the Gemini desktop app. `checks.agy_preflight` not ok: `python ../agy-delegate/scripts/agy_task.py preflight` and sign in to agy. `bundled_files` not ok: restore the skill |
+| `sync_status` is `out_of_sync` / `missing_target`, or `obsolete_files` listed | The agy-side copy differs from this skill | `$DR setup`, then `preflight` again |
+| `UIA_SETUP_FAILED` | The venv or the hash-pinned comtypes install failed | Show the user `failed` / `exit_code` (network, proxy, PyPI). Never install comtypes any other way |
+| `preflight` warns about an orphan instance | A tool instance whose last job is finished or failed | `$DR app close` when no job of this skill is active |
+| `preflight` warns that the app version changed | An app update since the last successful start | `$DR doctor` before the next job; then "Locator drift" if it reports misses |
+| A command hangs in `doctor`, `signin` or `app close` | A UI Automation call does not return (no timeout yet) | Stop the command, `$DR app status`, tell the user |
+
+## Sign-in
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| First use, or `doctor` shows `signed_in: false` | The dedicated profile is not signed in | Tell the user a Gemini window will open on their screen, then `$DR signin`; they sign in there. Never sign in for them |
+| `signin` fails with `HOST_BUSY` | A tool instance already runs (hidden or visible) | When no job needs it: `$DR app close`, then `signin` |
+| `signin` ends with `NOT_SIGNED_IN` | The user closed the window or `--timeout` (900 s) passed | Ask the user; run `signin` again |
+| A job step fails with `UI_LOCATOR_MISS` on `prompt_input`, `tools` or `new_chat` right after a fresh start | Often a signed-out profile, not a changed label | `$DR doctor`: `signed_in: false` means `signin`; else "Locator drift" |
+| `doctor` / a job runs in `host_mode: "D1"` | The D2 launch was blocked (`host_reason: "data_dir_switch_ignored"`); D1 uses the app's default profile | D1 uses the user's own sign-in. Tell the user D1 results are "research completion unverified" and close the instance after the job |
+
+## Locator drift (`UI_LOCATOR_MISS`)
+
+An app update renamed or moved a control. The fix is data, never code:
+
+1. Read the miss: the failing step's `relay_result.details` (or `doctor`'s `locators.<key>`) carries `locator`, `scope`, `expect`, `found`, `candidates` (similar names, only from the readable part of the page or a fixed list of generic labels), `override_snippet` and sometimes `hint` (`ambiguous: narrow names or scope` when several controls matched).
+2. Run `$DR doctor` (no quota) to see every locator at once: `summary` counts `resolved` / `miss`.
+3. Show the user the key, the candidates and the snippet. **Only with their consent**, merge the snippet into `%LOCALAPPDATA%\agy-deep-research\locators.local.json`: `{"version": 1, "locators": {"<key>": {"names": [...]}}}`. Only `version` and `locators` are allowed at the top (else `LOCATOR_CONFIG_ERROR`); each key's fields replace the bundled ones. Never edit `scripts/locators.json`.
+4. `$DR doctor` again: the key is `resolved`, and `locators_override` lists the keys the override file holds.
+5. Repeat the step only if nothing was sent (`relay_result.prompt_sent` is false). A `plan` that already sent its prompt left a conversation behind; a repeated `plan` starts a second one (quota).
+
+No candidates: nothing similar is on the page. Report it; the skill's bundled labels need an update.
+
+## Dialogs in the hidden instance (`UNEXPECTED_SURFACE`)
+
+A page other than the conversation (for example a crash-report consent dialog or the settings page) appeared in the tool's instance, or its privacy structure could not be read. The step stops before clicking anything more. Nobody can see or close a dialog in the hidden instance, and no command closes it.
+
+- During a research (`approve`, `collect`, `auto`): the research may still finish on Gemini's side. Tell the user and collect later; `collect` refuses the same way while the dialog is there.
+- If it keeps refusing: the report can be read in the user's Gemini history (the job's `url`, in the account the instance is signed in to). `$DR app close` clears the instance, and the job ends with it (no step re-opens its conversation).
+- A dialog that appears at every start of the dedicated profile (first-run or crash-report consent) is answered once by the user in `$DR signin`, which needs `app close` first.
+
+## Long waits
+
+The research wait reads the tree only; it never refreshes while progress (node count, status texts, thought titles, text length) changes. It ends with:
+
+| End | When | Then |
+|---|---|---|
+| `completed` | No stop button, the done phrase and a report control, held for 20 seconds | Report gates, step 7 of SKILL.md |
+| `RESEARCH_TIMEOUT` | The wait reached its cap, which `--timeout` sets (default 1200 s, Argon 1800 s) | Collect later; a longer research may need `collect --timeout` larger than the default |
+| `RECOVERY_UNAVAILABLE` | `stall_s` (3600 s) without change, and the job's return link (a sidebar link whose url equals the job's) is not visible now; nothing refreshed | Collect later |
+| `RESEARCH_STALLED` | No change for `stall_s` again after the one recovery (app menu reload, back through that link), or the recovery failed | Collect later |
+
+The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's margins. Every result reports `longest_no_change_s` and `recoveries`. A research keeps running on Gemini's side after the wait ends; `collect` binds the same conversation as long as the hidden instance still shows it (no other job, no `app close`).
+
+## Workers and the relay
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `JOB_WORKER_RUNNING` with a `worker_pid` | The job's detached worker still runs | Wait, or `collect` (it streams the worker). Nothing was changed |
+| `JOB_WORKER_RUNNING` with `worker_pid: null` | agy left only `relay/<step>_worker.log` (or `started.json` is unreadable): a worker may run with no recorded pid. The job is `running`; its tracer keeps running until the worker writes this step's result or the tracer's time limit ends | Tell the user. A later `collect` finalizes the report if that worker wrote one. If it keeps refusing once no worker runs, start a new job; a new job cannot bind this conversation while this job owns it |
+| `RELAY_NO_WORKER` | agy's relay wrote neither `started.json` nor `result.json` for `approve` / `auto` (`agy_rc`) | `status` (did a research start?), `preflight` for agy. The job is `error`: `plan` again or a new job |
+| `OUTPUT_NOT_CLEARED` | A file already at the staged report path could not be moved aside; the driver did not start | Report it (something holds the file). After `collect`: collect again once it is free. After `approve` / `auto`: `plan` again or a new job |
+| `WORKER_DIED` | The worker exited without a result | Collect later |
+| `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker | `status`, then collect later |
+| `NO_RELAY_RESULT` | agy produced no result (`agy_rc`) | `preflight` (agy signed in?), repeat once |
+| `--effort is not supported for model` from agy | A raw friendly model name reached `agy.exe` | Pass the model through `deep_research.py`, or use the slug `gemini-3.8-flash` |
+
+## Host and instance
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `GEMINI_IN_USE` | D1 is needed and the user's Gemini app runs | Ask the user to quit their Gemini app (their choice), or wait; repeat |
+| `HOST_BUSY` | Another step, `doctor`, `signin` or `app close` holds the host lock, or a `signin` window is open | Wait for the other command; `app status` |
+| `HOST_MODE_UNAVAILABLE` / `DRIVER_STATE_MISMATCH` | The job's pinned mode is not available, or its files disagree | A new job |
+| `HOST_START_TIMEOUT` | Gemini did not start within 60 seconds | Repeat once, then `doctor` |
+| `CONVERSATION_MISMATCH` on `edit` / `approve` / `collect` | The hidden instance shows another conversation (another job's `plan`, `app close`, a crash) | gates-and-exit-codes.md, "Recovery" |
+| `MODEL_NOT_AVAILABLE` | The requested model or thinking level is not in the menu | Show the user `details.available`; a new job with another `--gemini-model` |
+
+## R6
+
+| Symptom | Fix |
+|---|---|
+| `FOREGROUND_INVARIANT_VIOLATED` | The job is spent. Tell the user that the tool's Gemini took the focus or showed a window on their screen, ask what they saw, run `doctor` (its `foreground`), and start a new job only once the cause is known |
+| `FOREGROUND_UNMEASURED` | `foreground_invariant.reason` says why (`no_start_record`, `no_end_record`, `max_duration`, `sample_errors`, `no_pid_inventory`, `no_tool_dir`, `tracer_missing`, `start_failed: ...`). Needs Windows, `LOCALAPPDATA` set and `scripts/fg_tracer.py` startable with `python -I`. Fix, then repeat the step |
+
+## Known limitations
+
+- **comtypes in the relay's Python.** The relay starts the driver with its own interpreter (the `python` agy runs), not the driver venv; only `doctor`, `signin` and `app close` re-run in the venv. Job steps therefore fail with `UIA_UNAVAILABLE` unless comtypes loads in that Python. Report it; installing into the system Python needs the user's approval.
+- **WMI spawn window.** On the WMI spawn path, a worker started in the instant before its `relay/<step>_worker.log` exists is not detectable: `approve` / `auto` report `RELAY_NO_WORKER` although such a worker may run unmeasured.
+- **No COM call timeouts** in `doctor`, `signin` and `app close`.
+- **No conversation re-entry.** Nothing opens a job's conversation again once the hidden instance left it; only the research wait's single stall recovery returns to it, through a sidebar link that must be visible.

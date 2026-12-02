@@ -1,107 +1,120 @@
-# Architecture, app patch internals, confinement, job layout
+# Architecture, directory layouts, confinement, known limitations
 
-Read this when you debug the driver/relay/patcher, need to explain what the app patch changes, or need the job directory and relay file layout. Not needed to run a research.
+Read this when you debug the scripts, explain how a step travels, or need the job or tool directory layout. Not needed to run a research.
 
 ## Layers
 
 ```
-Claude Code (lead orchestrator & plan/report reviewer)
+Claude Code (orchestrator, plan and report reviewer)
   │
-  ├─ 1. Orchestration (scripts/deep_research.py — stdlib only)
-  │     subcommands preflight, setup, compose-prompt, init, plan, edit, approve, auto, status, collect
-  │     enforces the gates in gates-and-exit-codes.md
+  ├─ 1. scripts/deep_research.py (stdlib; runs on the user's desktop)
+  │     preflight, setup, doctor, signin, app, compose-prompt, init, plan, edit, approve, auto, status, collect
+  │     gates (gates-and-exit-codes.md), job.json, report promotion, <out>.meta.json
+  │     starts scripts/fg_tracer.py around every job step (R6, app-mode.md)
   │
-  ├─ 2. Operator relay (skills/agy-delegate/scripts/agy_task.py run --deep-research → scripts/relay_step.py)
-  │     agy runs headlessly under the PreToolUse confinement hook (AGY_CONFINE_MODE="deep-research")
-  │     relay_step.py turns <job>/relay/request.json into ONE driver step, writes relay/result.json
-  │     approve/auto/collect spawn a detached worker (mode: "detach") that streams relay/progress.jsonl
+  ├─ 2. skills/agy-delegate/scripts/agy_task.py run --deep-research -w <job dir>
+  │     agy runs headless under confine_hook.py (AGY_CONFINE_MODE=deep-research), on agy's own hidden desktop
+  │     agy may run exactly: python "<dr skill dir>/scripts/relay_step.py" --job "<job dir>"
   │
-  ├─ 3. CDP automation (scripts/run_deep_research.py — needs playwright)
-  │     connects to http://127.0.0.1:9223, selects model + Deep Research tool (EN/KO selectors)
-  │     cancels the auto-start countdown ([data-test-id="cancel-fuse-button"]) so no plan runs unreviewed
-  │     extracts plan cards, injects edit feedback, streams thoughts, converts the report DOM to GFM Markdown
-  │     binds the step's conversation (/app/<id>) and prints [CONVERSATION] / [REPORT_PROVENANCE]
+  ├─ 3. scripts/relay_step.py (stdlib): turns <job>/relay/request.json into ONE driver run, writes relay/result.json
+  │     approve / collect / auto with mode "detach": starts a worker through WMI, writes relay/started.json, returns
+  │     probes the conversation read-only before approve and collect (driver --step probe)
   │
-  ├─ 4a. Chrome launcher (scripts/chrome_launcher.py) — default, `--browser chrome`
-  │     opens a visible Chrome window on its own profile with --remote-debugging-port=9224 at gemini.google.com
-  │
-  └─ 4b. Desktop launcher & patcher (scripts/patch_gemini_app.py) — `--browser app`
-        patches %LOCALAPPDATA%\Google\Gemini\app-*\resources\app.asar, launches Gemini.exe hidden via WMI
+  └─ 4. scripts/run_deep_research.py (the driver, one step per run)
+        holds host.lock; gemini_host.py finds or starts the instance (D2 / D1) on the hidden desktop
+        moves its thread onto that desktop, then uia_backend.py (comtypes) reads the tree of the tool's windows only
+        steps.py: new chat, model, Deep Research, prompt, plan card + countdown cancel, edit, approve, research wait
+        locators.py + locators.json (+ locators.local.json), privacy.py (allow-list + scrub), report_md.py (tree -> GFM)
 ```
 
-The agy side has its own skill, `local-gemini-deep-research` (`~/.gemini/config/skills/local-gemini-deep-research`). `deep_research.py setup` copies `scripts/relay_step.py`, `scripts/run_deep_research.py`, `scripts/patch_gemini_app.py` and `references/SKILL.md` (that skill's body) there; `preflight` compares SHA-256 hashes and reports `sync_status`.
+`deep_research.py setup` copies the bundled driver files (`relay_step.py`, `run_deep_research.py`, `gemini_host.py`, `uitree.py`, `privacy.py`, `locators.py`, `locators.json`, `steps.py`, `uia_backend.py`, `report_md.py`, `fg_tracer.py`) and `references/SKILL.md` (the agy-side skill body) to `~/.gemini/config/skills/local-gemini-deep-research`, and deletes files an earlier release installed there (`obsolete_files`). `preflight` compares SHA-256 hashes and reports `sync_status` (`in_sync`, `out_of_sync`, `missing_target`). The relay runs the driver from that copy when it exists, else from this skill.
 
-## Chrome mode
+## The driver's stdout protocol (what the relay parses)
 
-Chrome accepts `--remote-debugging-port` when it runs on a non-default `--user-data-dir` (since Chrome 136 the switch is ignored on the default profile), so no installed program is modified and app updates do not matter. `chrome_launcher.py` starts `chrome.exe` through WMI (it outlives the relay worker) with that profile, port 9224, `--disable-renderer-backgrounding`, `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, and https://gemini.google.com/app. A running instance on the port is reused. The driver connects to the first gemini.google.com tab, or opens one when the user closed it; the relay reopens the window before its read-only probe. The Conversation Identity Gate works unchanged: conversation urls are the same `gemini.google.com/app/<id>` as in the app.
+| Line | Printed when |
+|---|---|
+| `[CONVERSATION] {"conversation_id", "url"}` | the step's conversation is bound; the relay saves it at once to `relay/conversation.json` and copies it into every result, errors included |
+| `Prompt submitted.` / `Clicking '계획 수정' (edit-button)...` / `Clicking '연구 시작'` | right before the act (fail closed); the relay sets `prompt_sent`, `edit_button_clicked`, `confirm_clicked` |
+| `=== [PLAN_REVIEW_HOOK_START] ===` … `END` | plan / edit: `{"event", "status", "url", "plan", "plan_count"}` |
+| `[Ns] Progress: <text>` | research wait; appended (scrubbed) to `relay/progress.jsonl` |
+| `[RESEARCH_META] {...}` | approve / collect / auto, success and failure: `host_mode`, `switches`, `longest_no_change_s`, `recoveries`, `research_completion_verified`, `report_warnings` |
+| `[REPORT_PROVENANCE] {"conversation_id", "url", "report_title"}` | the last line before `=== DEEP RESEARCH REPORT START ===` |
+| `[DRIVER_ERROR] {"code", "message", "details", "exit_code"}` (stderr) | every failure; its code and exit code win over anything else the relay could infer |
 
-The user's everyday Chrome profile is never used. The dedicated profile holds the Google sign-in; while the window is open, any local program can drive it through the port (the same exposure the patched app has on 9223).
+Gemini text that would look like one of these lines is printed with a `> ` prefix, so it can never stand in for a protocol line. The relay acts on a request at most once: a re-run after `prompt_sent`, `edit_button_clicked` or `confirm_clicked` is `STEP_ALREADY_ACTED`.
 
-In Chrome mode `patch_gemini_app.py` refuses to patch (`refused_chrome_mode`, `GEMINI_DR_BROWSER=chrome` in its environment), and the agy relay task tells agy not to run it.
+## Plan, edit, approve, research
 
-## What the app patch changes
+- **plan**: new chat (only through the sidebar's `새 채팅` link), the job's model and thinking level by the names the menu shows, Deep Research on, the prompt set and read back by SHA-256, send, bind the new `/app/<id>` url, wait for the plan card and cancel its countdown at once (verified; `plan_edit` is the second stop; fail closed with `COUNTDOWN_NOT_CANCELLED` / `UNREVIEWED_START`). Saves `relay/driver_state.json` (url, card count, cancel method, host mode, browser pid).
+- **edit**: refuses with `ALREADY_STARTED` when a research signal or a user turn follows the newest plan card; else `연구 계획 수정`, the feedback, the revised card (countdown cancelled).
+- **approve**: only with this job's driver state for that url (else `PLAN_CARD_STALE`, reason `no_reviewed_state`). Refuses before any click when a research already started (`ALREADY_STARTED`), when any turn follows the newest plan card, when that card has no enabled start, a running countdown, or another card count than reviewed (`PLAN_CARD_STALE`). Then exactly one Invoke of `연구 시작` and a progress signal within 60 seconds (else `RESEARCH_NOT_STARTED`).
+- **research wait** (approve / collect / auto): reads the tree only, every 5 seconds, re-binding the job's url each time. Progress = node count, status texts, thought titles, text length. Completion = no stop button, the done phrase, and a report control inside the report panel, held for 20 seconds. No refresh while progress changes; after `stall_s` (3600 s) without change, one recovery (app menu 보기 → 새로고침, back through the sidebar link whose url equals the job url exactly), and only when that link is visible right now. The wait also ends at its hard cap, which `--timeout` sets.
+- **extraction**: re-binds the url, re-checks completion, converts the report panel to GitHub-Flavored Markdown (`report_md.py`) and flags structural problems as `report_warnings` (`empty_report`, `no_heading`, `no_links`, `empty_table_cell`); nothing is refused for them.
+- **collect** runs the driver's `--step collect`: it never invokes anything but that one recovery. Before it, the relay's probe refuses with `COLLECT_WOULD_START` when the plan card still has an enabled start and no research signal follows it.
 
-Packaged Electron apps exit when they see an unauthorized command-line switch:
+## Privacy
 
-```javascript
-var Pg=wg(h.app.isPackaged&&P!=="dev",process.argv,process.execArgv);
-Pg?(c.error("security",_g,`(switch: --${Pg})`),Dt(),h.app.exit(1)):Rb();
-```
-
-`patch_gemini_app.py`:
-
-1. Copies `app.asar` to `app.asar.bak` (once), then rewrites the guard statement so the app appends `remote-debugging-port=9223` and `disable-renderer-backgrounding` itself and continues startup.
-2. Finds the statement with `SECURITY_GUARD_RE`. Every identifier group is `[\w$]+` because minified names change per release and may contain `$` (`m.app` in 1.16.x, `h.app` in 1.17+, `$m` logger argument in 1.19.0). If the statement itself changes shape the patch fails with `ASAR_PATTERN_MISMATCH`: update `SECURITY_GUARD_RE` and `scripts/tests/test_patch_pattern.py`.
-3. Keeps the exact byte length by padding the replacement with a trailing comment (`/*    */`), so ASAR header offsets stay valid.
-4. After writing, it records the patched version in the patch state file (`%LOCALAPPDATA%\agy-deep-research\patch_state.json`, outside the app directory that updates replace), which lets `preflight` tell an update from a first run. On a mismatch `--dry-run` returns `context_snippets` around the guard's anchors.
-5. `--check` and `--dry-run` never write; `--restore` copies `app.asar.bak` back. An app update installs a fresh `app-*` directory, which is unpatched until the patch runs again.
-
-**Updates.** The guard is a deliberate vendor block: its switch list includes `remote-debugging-port`, `remote-debugging-pipe`, `inspect`, `proxy-server` and `load-extension`, so no command-line-only route exists. Each update ships a new `app-<version>` directory, unpatched. Re-patching is automatic (next paragraph) but unannounced; a reshaped guard statement stops the skill until someone edits `SECURITY_GUARD_RE` and its test by hand. If the vendor enables Electron's ASAR integrity fuse, this patching approach stops working altogether.
-
-**Who triggers the patch.** `run_deep_research.py` calls `ensure_gemini_running_with_cdp()` at the start of every step: when CDP is not alive or the archive is unpatched it stops running `Gemini.exe` processes, patches, and relaunches hidden. The relay task template (`prompts/agy_relay_task.md`) also lets agy run `patch_gemini_app.py` once after `CDP_NOT_READY` / `CDP_CONNECT_FAILED`. Neither path asks the user, which is why SKILL.md makes Claude run `--check` and get consent before the first `plan` / `auto`.
-
-**Launch and throttling.** `Gemini.exe --hide` is started through WMI `Win32_Process.Create`, so no window or taskbar entry steals focus (`--show` launches visibly, used for the first sign-in). Chromium throttles hidden windows; the patched switch `--disable-renderer-backgrounding` plus CDP `Page.setWebLifecycleState("active")` and `Emulation.setFocusEmulationEnabled` keep the research running at full speed.
-
-**Port.** 9223 everywhere (avoids Chrome's default debugging port); override with `GEMINI_CDP_PORT`.
-
-**Driver resilience.** `is_generation_in_progress` detects the stop button / thinking overlay so a long thinking phase is never interrupted by a reload; prompts are sent with `send_btn.click(force=True)` and a keyboard `Enter` fallback (Angular/Quill ignores some synthetic clicks).
+Only nodes inside the page's single `main` landmark, outside the sidebar region (chat titles, account), may have their text read out; anything unexpected reads nothing. Every line, log, result, progress entry and snapshot also passes `privacy.scrub` (e-mail addresses and `Google 계정:` / `Google Account:` lines redacted). `doctor --snapshot` hides Text, ListItem and Hyperlink names even inside that region.
 
 ## Confinement of the agy operator
 
-`agy_task.py run --deep-research -w <job_dir>` runs agy under `confine_hook.py`:
+`agy_task.py run --deep-research -w <job dir>` installs `confine_hook.py` for the run:
 
-- **Reads**: only `<job_dir>` and the deep-research skill dir (`AGY_CONFINE_DR_DIR`). Elsewhere denied (`rule: "path"`).
-- **Writes**: only `<job_dir>`. Caller control files (`prompt.md`, `goal.md`, `feedback_*.md`, `job.json`, and every path under `relay/`, including the staged reports `relay/report_<seq>.md`, `relay/conversation.json` and `relay/progress.jsonl`) are denied (`rule: "protected"`).
-- **Shell**: only a plain Python invocation of `relay_step.py --job <job_dir>` or `patch_gemini_app.py`, with Python flags from `-u -B -E -s -S -O -OO`. Chaining, redirection, backticks, subshells, `python -c` / `-m` are denied (`rule: "shell"`).
+- **Shell**: one `run_command` shape only, `INTERP [FLAGS] <dr skill dir>\scripts\relay_step.py --job <job dir>` (`--job=<job dir>` also accepted): INTERP a bare `python` / `python3` / `py` (optionally `.exe`) or the literal interpreter path of the hook; FLAGS from `-u -B -E -s -S -O -OO`; nothing after the job dir (no `--worker`: the relay starts its own worker); no `'` `^` `%` `!` `&` `|` `<` `>` `(` `)` `;` `` ` `` `$` or newline. Anything else: `rule: "shell"`.
+- **Reads**: the job dir and the deep-research skill dir only (`rule: "path"` elsewhere).
+- **Writes**: the job dir only, and never `job.json`, `prompt.md`, `goal.md`, `feedback_*.md`, anything under `relay/` (request, result, started, foreground and tracer files, driver state, staged reports, conversation pin, progress), executable or Python files, or files named like the interpreter (`rule: "protected"`). The relay's own writes come from its child processes, which the hook does not see.
 - **Browser and MCP tools**: denied (`rule: "tool"`).
 
 This is why a prompt must be self-contained: neither agy nor Gemini can read the user's repository.
 
 ## Job directory
 
-Default root: `%LOCALAPPDATA%\agy-deep-research\jobs\<job_id>` (Windows), `~/.cache/agy-deep-research/jobs/<job_id>` (POSIX), or `$AGY_DR_JOBS/<job_id>`.
+Root: `%LOCALAPPDATA%\agy-deep-research\jobs\<job_id>` (Windows), `$XDG_CACHE_HOME` or `~/.cache` + `/agy-deep-research/jobs/<job_id>` elsewhere, or `$AGY_DR_JOBS/<job_id>`.
 
 ```
 <job_dir>/
-  job.json              orchestrator state: status, seq, url, plan count, resolved models, goal_sha256, rejections
-  prompt.md             exact research prompt
-  goal.md               fixed acceptance criteria
-  plan_v1.md, plan_v2.md
-  feedback_2.md         edit feedback for plan_v2
-  approval.md           recorded approval reason
-  report.md             accepted report
+  job.json               state: status, seq, url, plan_count, latest_plan, models, goal_sha256, fg_tracer record,
+                         foreground_invariant(_violated), research_meta, rejections, host "uia"
+  prompt.md, goal.md     the research prompt and the fixed acceptance criteria
+  plan_v1.md, plan_v2.md, feedback_2.md, approval.md
+  report.md              the accepted report (also copied to --out)
   relay/
-    request.json        step request written by deep_research.py
-    started.json        detached worker pid
-    progress.jsonl      {"ts", "elapsed_s", "text"} per line
-    result.json         step result written by relay_step.py
-    conversation.json   the conversation the last relay run bound
-    report_<seq>.md     staged report; promoted to --out / report.md only after the gates
-    rejected_<seq>.*    report/result/progress refused by the Conversation Identity Gate
+    request.json         one step request (written by deep_research.py)
+    result.json          the step result (written by relay_step.py)
+    started.json         the detached worker's pid (approve / collect --detach / auto)
+    <step>_worker.log    the worker's log; created before the worker starts
+    <step>_<seq>.cmd.json, <step>_<seq>.stdout.txt, <step>_<seq>.stderr.txt   driver argv and scrubbed logs
+    conversation.json    the conversation the last relay run bound
+    driver_state.json    the reviewed plan state (url, cards, cancel, host_mode, browser_pid)
+    progress.jsonl       {"ts", "elapsed_s", "text"} per line
+    foreground.jsonl     R6 tracer records of every step
+    report_<seq>.md      staged report; promoted to --out / report.md only after the gates
+    preexisting_<seq>.report.md   a file found at the staged path before the driver ran, moved aside
+    rejected_<seq>.*     result / report / progress refused by the Conversation Identity Gate
+  relay.prev-<time>/     an earlier generation's relay/ after `init` reused the job id
 ```
 
-`<out>.meta.json` next to the report records prompt, goal, `goal_sha256`, approved plan, approval reason, conversation, report statistics, `report_warnings`, and the resolved models. The `request.json` / `result.json` field lists are in `references/SKILL.md` (relay mode section).
+`<out>.meta.json` next to the report records prompt, goal, `goal_sha256`, approved plan, approval reason, conversation, report statistics, `report_warnings`, models, the research meta and the foreground invariant.
+
+## Tool directory (`%LOCALAPPDATA%\agy-deep-research\`)
+
+| Path | Content |
+|---|---|
+| `gemini-profile\` | the dedicated Gemini profile (D2); holds the sign-in |
+| `host.json`, `host.lock` | the instance record and the one-operation-at-a-time lock |
+| `venv\` | the driver venv with `comtypes==1.4.11` (`AGY_DR_VENV` overrides) |
+| `locators.local.json` | optional label overrides (troubleshooting.md, "Locator drift") |
+| `fg\` | per-run tracer stop files, out of agy's reach |
+| `doctor\` | `doctor --snapshot` files |
+| `jobs\` | job directories |
 
 ## How model settings travel
 
-`deep_research.py` → `agy_task.py --model <slug> run --effort <effort> --deep-research` → `relay/request.json` (`gemini_model`, `gemini_thinking`, `env.GEMINI_DR_MODE`, `env.GEMINI_DR_THINKING`) → `run_deep_research.py` `ensure_pro_mode` selects the mode and thinking level in the app UI → resolved values are stored in `job.json` and `<out>.meta.json`.
+`deep_research.py` → `agy_task.py --model <slug> run --effort <effort> --deep-research` → `relay/request.json` (`env.GEMINI_DR_MODE`, `env.GEMINI_DR_THINKING`) → the driver picks the menu item by the names the menu shows (`model_aliases` in `locators.json`: `pro` → Neon, `flash` → Hydrogen, `argon` / `carbon` → 카본) in the new chat of `plan` / `auto` only.
+
+## Known limitations
+
+- **Job steps need comtypes in the relay's Python.** The relay runs the driver with its own interpreter (the `python` agy invokes), not the driver venv; only `doctor`, `signin` and `app close` re-run themselves in the venv. Without comtypes there, every job step fails with `UIA_UNAVAILABLE`. Do not install anything into the system Python without the user's approval; report it.
+- **WMI spawn window.** A relay worker started through WMI in the instant before its `<step>_worker.log` exists is not detectable: `approve` / `auto` then report `RELAY_NO_WORKER` although a worker may run unmeasured.
+- **No COM call timeouts in `doctor`, `signin` and `app close`.** A hung UI Automation call hangs the command; stop it, then check `app status`.
+- **No conversation re-entry.** Nothing opens a job's conversation again once the hidden instance left it (app-mode.md, "Lifetime").

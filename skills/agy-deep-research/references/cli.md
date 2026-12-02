@@ -1,79 +1,80 @@
-# CLI reference: subcommands, options, model and effort settings
+# CLI reference: subcommands, options, outputs, models
 
-Read this when you need an option that SKILL.md does not show (compose flags, timeouts, `collect --url`, model pinning, environment variables). `python scripts/deep_research.py <subcommand> --help` is the source of truth; timeouts and thresholds are the constants at the top of `scripts/deep_research.py`.
+Read this when you need an option SKILL.md does not show (compose flags, timeouts, `collect --url`, model pinning, environment variables) or the meaning of an output field. The argument parser in `scripts/deep_research.py` (`build_parser`) is the source of truth; timeouts and thresholds are the constants at the top of that file.
 
 ## Naming a job
 
 Every job subcommand takes `--job` (aliases `--job-dir`, `-j`).
 
-- A bare id (`--job vector-db`) resolves under the isolated jobs root (see architecture.md). **Use this form.**
-- Omitting `--job` on `init` / `auto` allocates `<timestamp>-<hex>`; read `job_id` from the JSON output.
-- A path (absolute, or containing `/`, `\`, or a leading `.`) is used as given and refused with `GIT_REPO_ESCAPE` when any parent holds `.git`. A relative path typed inside a repository always fails.
+- A bare id (`--job vector-db`) resolves under the isolated jobs root (architecture.md, "Job directory"). **Use this form.**
+- Omitting `--job` on `init` / `auto` allocates `<timestamp>-<hex>`; read `job_id` from the output.
+- A path (absolute, or containing `/`, `\`, or a leading `.`) is used as given and refused with `GIT_REPO_ESCAPE` when any parent holds `.git`.
 
-`--out` may point anywhere, including the user's repository; only the job directory must be outside git.
+`--out` may point anywhere, including the user's repository; only the job directory must be outside git. Jobs created by an earlier release (a `browser` field, no `host: "uia"`) are refused with `LEGACY_BROWSER_MODE`: start a new job.
 
 ## Subcommands
 
 | Subcommand | Options | What it does |
 |---|---|---|
-| `preflight` | `[--target-dir DIR]` | Checks agy, playwright, Gemini app install, CDP liveness, and script sync. Exit 4 on failure. |
-| `setup` | `[--target-dir DIR]` | Copies the bundled scripts and `references/SKILL.md` into the agy skill dir. |
+| `preflight` | `[--target-dir DIR]` | Read-only. Platform, agy (`agy_task.py preflight`), bundled files, `sync_status`, driver venv (`checks.uia`), app install (`checks.app`), the tool's instances (orphan warning), app version against the last successful start. Exit 4 with `codes` (`UNSUPPORTED_PLATFORM`, `UIA_UNAVAILABLE`, `APP_NOT_INSTALLED`) or when agy / bundled files fail. |
+| `setup` | `[--target-dir DIR]` `[--with-venv]` | Copies the driver files and `references/SKILL.md` to the agy skill dir, removes obsolete files. `--with-venv` also creates `%LOCALAPPDATA%\agy-deep-research\venv` and installs `comtypes==1.4.11` with `--require-hashes` from `scripts/requirements-uia.txt` (a download from PyPI: ask the user first). |
+| `doctor` | `[--snapshot]` `[--no-start]` | No quota, read-only on the page. Finds or starts the tool's hidden instance (`--no-start`: only an instance that already runs), reports `host_mode`, `host_reason`, `instances`, `binding`, `privacy_region`, `signed_in`, every locator (`resolved` / `miss` with `candidates` and `override_snippet`), `summary`, `locators_override` (keys taken from `locators.local.json`) and `foreground` (R6 trace). Closes an instance it started itself. `--snapshot` writes a scrubbed snapshot under `%LOCALAPPDATA%\agy-deep-research\doctor`. |
+| `signin` | `[--timeout SEC]` (default 900) | Starts the dedicated profile **visibly** on the user's desktop, waits until the user signed in (logs only true/false), then quits it through the app menu. `HOST_BUSY` while any instance of the tool runs; `NOT_SIGNED_IN` (exit 2) on timeout or when the window was closed first. |
+| `app` | `status` \| `close` | `status`: the tool's instances. `close`: closes all of them (never the user's Gemini); `APP_CLOSE_INCOMPLETE` (exit 3) when some remain. |
 | `compose-prompt` | `--objective TEXT` `[--goal TEXT]` `[--context-scope TEXT]` `[--axes TEXT]...` `[--sources-policy TEXT]` `[--output-spec TEXT]` `[--workspace-sources TEXT]` `[--entities TEXT]...` `[--metrics TEXT]...` `[--exclusions TEXT]` `[--prompt-out FILE]` `[--goal-out FILE]` | Prints (and optionally writes) a 5-block XML prompt and a goal rubric. Starts nothing. |
-| `init` | `[--job ID]` `[--browser {chrome,app}]` `--prompt TEXT` \| `--prompt-file FILE` `--goal TEXT` \| `--goal-file FILE` `[--out PATH]` `[--compose-xml]` `[--strict-xml]` + compose flags | Creates the job, writes `prompt.md` / `goal.md`, locks model settings. Output `warnings` lists sensitive-keyword hits, `architecture_warnings` lists local-path and JSON-only traps. |
-| `plan` | `--job ID` `[--deadline SEC]` `[--strict-xml]` | Runs the plan step, cancels the auto-start countdown, saves `plan_v1.md`. |
-| `edit` | `--job ID` `--feedback TEXT` \| `--feedback-file FILE` `[--allow-questions]` `[--deadline SEC]` | Sends imperative feedback, saves `plan_vN.md`. |
-| `approve` | `--job ID` `--reason TEXT` `[--out PATH]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | Approval gate, then starts the detached research. Without `--no-wait` it streams progress and finalizes the report. |
-| `auto` | `init` options (including `--browser`) + `[--reason TEXT]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | `init` + unreviewed research + report gates. |
-| `status` | `--job ID` | Job state, worker pid liveness, latest progress. `ready_to_collect` means the worker finished. |
-| `collect` | `--job ID` `[--out PATH]` `[--url URL]` `[--no-wait]` `[--detach]` `[--timeout SEC]` `[--poll-interval SEC]` | Fetches the report from the job's own conversation and runs the report gates. Never starts a research (`COLLECT_WOULD_START`). `--url` binds a job that never recorded its conversation. |
+| `init` | `[--job ID]` `--prompt TEXT` \| `--prompt-file FILE` `--goal TEXT` \| `--goal-file FILE` `[--out PATH]` `[--compose-xml]` `[--strict-xml]` + compose flags | Creates the job, writes `prompt.md` / `goal.md`, locks model settings. `warnings`: sensitive-keyword hits; `architecture_warnings`: `LOCAL_PATH_REFERENCE`, `JSON_ONLY_OUTPUT_TRAP`. Re-using an existing id moves its `relay/` to `relay.prev-<time>`. |
+| `plan` | `--job ID` `[--deadline SEC]` `[--strict-xml]` | New chat, model, Deep Research, prompt, plan card with its countdown cancelled; saves `plan_v1.md`. |
+| `edit` | `--job ID` `--feedback TEXT` \| `--feedback-file FILE` `[--allow-questions]` `[--deadline SEC]` | Sends imperative feedback, saves `plan_vN.md`. Needs status `plan_ready` / `plan_revised`. |
+| `approve` | `--job ID` `--reason TEXT` `[--out PATH]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | Approval gate, then a detached worker clicks `연구 시작` once and waits for the report. `--no-wait` returns `status: "started"` once the worker runs; without it, it streams progress and finalizes the report. |
+| `auto` | `init` options + `[--reason TEXT]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | `init`, then one detached worker: plan (countdown cancelled, plan saved), approve of that plan, research, report gates. No review. |
+| `status` | `--job ID` | Job state, worker pid and liveness, latest progress, last relay result `relay_result_status` / `relay_result_code`. `ready_to_collect`: the worker finished with a report. |
+| `collect` | `--job ID` `[--out PATH]` `[--url URL]` `[--no-wait]` `[--detach]` `[--timeout SEC]` `[--poll-interval SEC]` | Finalizes a finished worker's result, streams a running worker, or runs a `collect` relay step on the job's own conversation and applies the report gates. Never starts a research (`COLLECT_WOULD_START`). `--url` binds a job that never recorded its conversation. |
 
-`compose-prompt`, `init`, `plan`, `edit`, `approve`, `auto`, `collect` also accept `--agy-model`, `--agy-effort`, `--gemini-model`. `plan`, `edit`, `approve`, `auto`, `collect` accept `--dr-skill-dir` (override the agy skill dir).
+`compose-prompt`, `init`, `plan`, `edit`, `approve`, `auto`, `collect` also accept `--agy-model`, `--agy-effort`, `--gemini-model`. `plan`, `edit`, `approve`, `auto`, `collect` accept `--dr-skill-dir` (override the agy skill dir). No subcommand has a `--show` or `--browser` option.
 
-Defaults for `--deadline` (plan/edit) and `--timeout` (approve/auto/collect) come from `DEFAULT_PLAN_DEADLINE` / `DEFAULT_TIMEOUT`, and from `ARGON_PLAN_DEADLINE` / `ARGON_TIMEOUT` when the Gemini model is Argon. The driver keeps waiting for a plan while Gemini is visibly generating, up to `GEMINI_DR_PLAN_MAX_WAIT` (env, read by `run_deep_research.py`).
+`doctor`, `signin` and `app close` re-run themselves in the driver venv when the current Python lacks the pinned comtypes (`AGY_DR_REEXEC` marks the child).
 
-Supporting scripts (each has `--help`):
+## Timeouts
 
-```bash
-python scripts/patch_gemini_app.py [--port PORT] [--check] [--dry-run] [--show] [--restore]
-python scripts/relay_step.py --job <job_dir> [--dry-run]
-python scripts/run_deep_research.py --step {plan,edit,approve,auto} --prompt <text> [--output <path>] [--dry-run]
-```
-
-`patch_gemini_app.py` without `--check` / `--dry-run` / `--restore` modifies and relaunches the installed app.
-
-## Where the research runs (`--browser`)
-
-Set on `init` / `auto` and fixed for the job (stored as `browser` in `job.json`; precedence: option, then `AGY_DR_BROWSER`, then `chrome`). Jobs created before the option existed have no field and run in app mode.
-
-| Value | What happens | Port |
+| Setting | Default | Argon / 카본 |
 |---|---|---|
-| `chrome` (default) | `scripts/chrome_launcher.py` opens a visible Chrome window on its own profile at gemini.google.com and the driver connects to it. Nothing installed is modified. The user signs in to Google in that window once | 9224 (`GEMINI_DR_CHROME_PORT`) |
-| `app` | The Gemini desktop app is patched and started hidden (references/app-mode.md) | 9223 (`GEMINI_CDP_PORT`) |
+| `plan` / `edit` `--deadline` (the relay kills the driver after it) | `DEFAULT_PLAN_DEADLINE` 960 s | `ARGON_PLAN_DEADLINE` 1200 s |
+| `approve` / `auto` / `collect` `--timeout` (research wait budget; the driver's hard cap and `deep_research.py`'s stream wait) | `DEFAULT_TIMEOUT` 1200 s | `ARGON_TIMEOUT` 1800 s |
 
-```bash
-python scripts/chrome_launcher.py --check   # read-only: chrome.exe path, profile, port liveness
-python scripts/chrome_launcher.py           # open (or reuse) the window, e.g. for the first sign-in
-```
+Inside a plan step the plan-card wait gets what the deadline leaves after the other waits, capped by `GEMINI_DR_PLAN_MAX_WAIT` (default 900 s). The research wait's single stall recovery needs `stall_s` (3600 s) without progress, so it can only happen when `--timeout` is larger than that plus the step's margins; with the default the wait ends first with `RESEARCH_TIMEOUT` (collect later). A deadline or timeout too short for the step's own waits is `DEADLINE_TOO_SHORT`.
 
-Chrome-mode environment: `GEMINI_DR_CHROME_PATH` (chrome.exe), `GEMINI_DR_CHROME_PROFILE` (default `%LOCALAPPDATA%\agy-deep-research\chrome-profile`), `GEMINI_DR_CHROME_PORT`. `deep_research.py` passes `GEMINI_DR_BROWSER` to the relay and driver (the driver itself defaults to the app when it is unset).
+## Output fields
+
+- `plan` / `edit`: `status` (`plan_ready` / `plan_revised`), `job_id`, `seq`, `plan_iterations`, `url` (the conversation), `plan_count` (plan-control turns in the conversation), `plan_file`, `plan`, `foreground_invariant`, `foreground_invariant_violated`.
+- `approve --no-wait` / `auto --no-wait`: `status: "started"`, `pid`, `out_path`, `fg_run_id`.
+- A completed `approve` / `auto` / `collect`: `status: "completed"`, `report_file`, `meta_file`, `url`, `conversation_id`, `report_title`, `report_chars`, `sources_count`, `report_warnings`, `plan_iterations`, `elapsed_s`, `progress_highlights`, the models, and the research meta:
+  - `host_mode`: `D2` or `D1` (app-mode.md);
+  - `switches`: allowed switch names on the running app's command line (names only);
+  - `longest_no_change_s`: the longest stretch without progress during the wait;
+  - `recoveries`: the stall recovery, if one ran;
+  - `research_completion_verified`: false on D1 (present the report as "research completion unverified");
+  - `foreground_invariant`, `foreground_invariant_violated`.
+- Every failure: `status: "error"`, `exit_code`, `code`, `message`, often `hint`, and for relay steps `relay_result` (the relay's result, including `prompt_sent` / `confirm_clicked`, `details`, `conversation_url`).
 
 ## Model and effort settings
 
 | Option | Controls | Default |
 |---|---|---|
-| `--agy-model` | agy model that operates the relay (passed to `agy_task.py --model`) | `flash 3.8` |
+| `--agy-model` | agy model that operates the relay (`agy_task.py --model`) | `flash 3.8` |
 | `--agy-effort` | agy reasoning effort: `low`, `medium`, `high` | `high` |
-| `--gemini-model` | Gemini app mode that does the research, with thinking level | `Pro`, `high` |
+| `--gemini-model` | Gemini mode that does the research, with thinking level | `Pro`, `high` |
 
-Leave the agy settings at their defaults: agy only runs `relay_step.py`, so a larger agy model adds startup latency and no research quality.
+Leave the agy settings at their defaults: agy only runs `relay_step.py`.
 
-| `--gemini-model` | Use for |
-|---|---|
-| `flash` | Fast, broad scoping with low quota use. Spell out sub-steps in `<investigation_axes>`. |
-| `pro` (default) | Standard literature reviews and technical comparisons. |
-| `argon` | Frontier reasoning and verification. One run uses a large share of the subscription quota, so never run it in `auto`; always review the plan first. Longer deadline and timeout apply automatically. |
+| `--gemini-model` | Menu item picked | Use for |
+|---|---|---|
+| `flash` | Hydrogen | Fast, broad scoping with low quota use |
+| `pro` (default) | Neon | Standard literature reviews and technical comparisons |
+| `argon` / `carbon` | 카본 | Frontier reasoning. One run uses a large share of the subscription quota: never in `auto`; longer deadline and timeout apply automatically |
 
-**Model lock.** `--gemini-model` is applied only in the new chat during `plan` / `auto`. `edit`, `approve`, `collect` never touch the model menu (they log `[MODEL_OBSERVED]`). To change the model, start a new job.
+The driver matches the menu items the app shows at run time (`model_aliases` in `locators.json`); a request no item matches is `MODEL_NOT_AVAILABLE` with `details.available`, several matches `MODEL_AMBIGUOUS`. `GEMINI_DR_THINKING` (`low` / `medium` / `high`; ko menu words are tried too) sets the thinking level.
+
+**Model lock.** The model is selected only in the new chat of `plan` / `auto`. `edit`, `approve`, `collect` never touch the model menu. To change the model, start a new job.
 
 **Aliases** (case-insensitive; anything else is passed through verbatim):
 
@@ -81,26 +82,22 @@ Leave the agy settings at their defaults: agy only runs `relay_step.py`, so a la
 |---|---|---|
 | agy model | `flash 3.8` (agy slug `gemini-3.8-flash`) | `flash`, `flash 3.8`, `flash-3.8`, `flash3.8`, `3.8 flash`, `3.8-flash`, `플래시` |
 | agy model | `pro` | `pro`, `pro 3.8`, `pro-3.8`, `pro3.8`, `3.8 pro`, `프로` |
-| agy effort | `high` | `high`, `높음`, `h`, `최대`, `hi` |
-| agy effort | `medium` | `medium`, `중간`, `보통`, `m`, `med`, `mid` |
-| agy effort | `low` | `low`, `낮음`, `l`, `lo` |
+| agy effort | `high` / `medium` / `low` | `높음`, `h`, `최대`, `hi` / `중간`, `보통`, `m`, `med`, `mid` / `낮음`, `l`, `lo` |
 | Gemini model | `Pro` / `high` | `pro`, `3.8 pro`, `pro 3.8`, `high`, `높음`, `pro high`, `pro-high`, `pro (높음)`, `프로`, `advanced` |
 | Gemini model | `Flash` / `high` | `flash`, `flash 3.8`, `flash-3.8`, `flash3.8`, `3.8 flash`, `플래시` |
 | Gemini model | `Argon` / `high` | `argon`, `아르곤` |
 
-An invalid effort exits 5 (`INVALID_EFFORT`). `agy_task.py` maps the friendly agy model name to the binary slug, because `agy.exe` rejects `--effort` together with a raw name such as `"flash 3.8"`.
+An invalid effort exits 5 (`INVALID_EFFORT`).
 
-**Resolution order**, highest first:
+**Resolution order**, highest first: the command-line option; `job.json` (inherited by later steps); `AGY_DR_MODEL`, `AGY_DR_EFFORT`, `GEMINI_DR_MODEL` (`GEMINI_DR_THINKING` overrides the thinking level); `AGY_MODEL` / `AGY_TASK_MODEL`, `AGY_EFFORT` / `AGY_TASK_EFFORT`, `GEMINI_MODEL` / `GEMINI_DR_MODE`; the built-in defaults.
 
-1. Command-line option on the subcommand.
-2. `job.json` (settings resolved earlier in the job are inherited by later steps).
-3. `AGY_DR_MODEL`, `AGY_DR_EFFORT`, `GEMINI_DR_MODEL`; `GEMINI_DR_THINKING` (`low` / `medium` / `high`) overrides the thinking level.
-4. `AGY_MODEL` or `AGY_TASK_MODEL`; `AGY_EFFORT` or `AGY_TASK_EFFORT`; `GEMINI_MODEL` or `GEMINI_DR_MODE`.
-5. Built-in defaults (`DEFAULT_AGY_MODEL`, `DEFAULT_AGY_EFFORT`, `DEFAULT_GEMINI_MODEL`, `DEFAULT_GEMINI_THINKING`).
+## Environment variables
 
-Other environment variables: `AGY_DR_JOBS` (jobs root), `AGY_DR_SKILL_DIR` (agy skill dir), `AGY_TASK` (path of `agy_task.py`), `GEMINI_CDP_PORT`, `AGY_DR_POLL_INTERVAL`, `GEMINI_APP_BASE_DIR` (where the `app-*` directories are; default `%LOCALAPPDATA%\Google\Gemini`), `AGY_DR_PATCH_STATE` (patch state file; default `%LOCALAPPDATA%\agy-deep-research\patch_state.json`).
+`AGY_DR_JOBS` (jobs root), `AGY_DR_SKILL_DIR` / `AGY_CONFINE_DR_DIR` (agy skill dir), `AGY_TASK` (path of `agy_task.py`), `AGY_DR_VENV` (driver venv), `AGY_DR_POLL_INTERVAL` (stream poll), `GEMINI_DR_PLAN_MAX_WAIT` (plan-card wait cap). `LOCALAPPDATA` must be set: the tool directory and the app's stub are found through it.
 
-`preflight` reports the app patch under `checks.gemini_app.patch`: `app_version`, `patched`, `pattern_match` (whether `SECURITY_GUARD_RE` still finds the guard), `last_patched_version` and `update_needs_repatch`. It reads only; `patch_gemini_app.py --check` shows the version fields too.
+## Scripts Claude never runs directly
+
+`relay_step.py` (agy runs it), `run_deep_research.py` (the relay runs it), `fg_tracer.py` (`deep_research.py` runs it). Running them by hand skips the gates, the confinement or the R6 measurement.
 
 ## Examples
 
@@ -123,8 +120,22 @@ python scripts/deep_research.py init --job vector-db --compose-xml \
   --metrics "Recall@10" --metrics "p99 latency" --exclusions "vendor marketing pages"
 ```
 
-Bind and collect a research whose job lost its conversation url:
+Give a longer research more time (the stall recovery becomes possible above 3600 s plus margins):
+
+```bash
+python scripts/deep_research.py approve --job vector-db --no-wait --timeout 5400 --reason "plan_v1 covers every goal item: engines, metrics, cost."
+```
+
+Bind a job that never recorded its conversation (refused when another job owns it):
 
 ```bash
 python scripts/deep_research.py collect --job vector-db --url https://gemini.google.com/app/<conversation_id>
+```
+
+Inspect and close the tool's hidden instance:
+
+```bash
+python scripts/deep_research.py app status
+python scripts/deep_research.py app close
+python scripts/deep_research.py doctor --no-start
 ```
