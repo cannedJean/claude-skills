@@ -145,7 +145,8 @@ class UnknownWorkerPidRefusedTest(PriorGenerationBase):
             rc, res = self.run_dr(argv)
         self.assertEqual((rc, (res or {}).get("code")), (2, "JOB_WORKER_RUNNING"), res)
         self.assertIsNone(res.get("worker_pid"))
-        self.assertIn("collect --url", res.get("hint") or "")   # recovery route for the old conversation
+        self.assertNotIn("collect --url", res.get("hint") or "")   # a new job could not bind this conversation
+        self.assertIn("`collect` on this job", res.get("hint") or "")   # the route that works: a later collect
         self.assertNotIn("http", res.get("hint") or "")
         job = self.job()
         self.assertEqual((job["status"], job["seq"]), ("running", 2))

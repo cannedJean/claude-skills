@@ -121,16 +121,20 @@ IDENTITY_CODES = ("CONVERSATION_MISMATCH", "REPORT_PROVENANCE_MISSING")
 # top-level host_mode is the job's pin, which run_deep_research.JobFiles reads) (spec 23.2: D1 is "completion not
 # verified")
 RESEARCH_META_FIELDS = ("host_mode", "switches", "longest_no_change_s", "recoveries", "research_completion_verified")
+# No step navigates to a conversation (spec 21.3): edit / approve / collect work only while the hidden Gemini app still
+# shows the job's own conversation. Once another job's plan or `app close` replaced it, the job cannot continue.
+NOT_SHOWN = ("works only while the hidden Gemini app still shows this job's conversation (no step navigates to it); "
+             "if another job's plan or `app close` replaced it, this job cannot continue: start a new job")
 MISMATCH_HINT = (
-    "nothing was saved to the job or to --out. The research keeps running in this job's own conversation: "
-    "run `collect` again when no other job is driving the Gemini app (one job drives the app at a time)."
+    "nothing was saved to the job or to --out. The research keeps running in this job's own conversation on Gemini's "
+    "side. `collect` " + NOT_SHOWN + "; the user can read the research in the Gemini app (the job's url)."
 )
 PROVENANCE_HINT = (
     "nothing was saved to the job or to --out. The relay/driver copy that ran does not report where a report came from: "
     "run `deep_research.py setup` (preflight then shows in_sync), then `collect` again."
 )
 APPROVE_AGAIN_HINT = (
-    "nothing was clicked: the plan still awaits approval. Approve again when no other job is driving the Gemini app."
+    "nothing was clicked: the plan still awaits approval in this job's conversation. `approve` " + NOT_SHOWN + "."
 )
 # driver codes of approve / collect / auto after which the research may still run (or have finished) in the job's
 # own conversation: the caller collects later and never approves again (steps.py error table, "started?")
@@ -153,10 +157,17 @@ USER_QUERY_AFTER_CARD_HINT = (
     "conversation with `status`; if a research runs there, run `collect` later; if none runs, start a new job. "
     "Nothing was clicked by this step."
 )
+SURFACE_CLOSE = ("Nobody can see or close a dialog in the hidden instance and no command closes it; while it is up "
+                 "every step of this job refuses the same way. `deep_research.py app close` ends the instance, and "
+                 "this job with it (no step re-opens its conversation): then start a new job")
 SURFACE_RESEARCH_HINT = (
     "a window outside the Gemini conversation (a crash-reporting or settings dialog) appeared in the app, so the wait "
-    "ended and nothing more was clicked. The research may still finish in this job's own conversation: once the "
-    "dialog is closed, run `collect` later (never approve again)."
+    "ended and nothing more was clicked. The research may still finish on Gemini's side: try `collect` later (never "
+    "approve again); the user can read it in the Gemini app (the job's url). " + SURFACE_CLOSE + "."
+)
+SURFACE_HINT = (
+    "a window outside the Gemini conversation (a crash-reporting or settings dialog, or an unreadable page) is in the "
+    "app; the step stopped before clicking anything more. " + SURFACE_CLOSE + "."
 )
 RELAY_NO_WORKER_HINT = (
     "agy's relay step wrote neither relay/started.json nor relay/result.json, so no research worker runs for this "
@@ -164,8 +175,15 @@ RELAY_NO_WORKER_HINT = (
     "conversation, run `collect` later; otherwise start a new job."
 )
 PLAN_STEP_HINT = (
-    "another job or the user moved the shared Gemini page during this step; nothing from it was used. Repeat the step "
-    "when no other job is driving the Gemini app (one job drives the app at a time)."
+    "the hidden Gemini app showed another conversation during this step; nothing from it was used. A `plan` may be "
+    "repeated (it opens a new chat of its own). `edit` " + NOT_SHOWN + " (with prompt_sent false the reviewed plan is "
+    "unchanged)."
+)
+WORKER_NO_PID_HINT = (
+    "nothing was changed. Its tracer is left running until the worker writes this step's result or its own time limit "
+    "ends. Run `collect` on this job later: once the worker wrote this step's result, collect finalizes it. If it keeps "
+    "refusing once no relay worker of this job runs, this job cannot continue (no other job may bind its conversation): "
+    "the user can read the research in the Gemini app (the job's url), and a new job starts over."
 )
 
 
@@ -342,9 +360,10 @@ def failure_hint(res: dict, code: str) -> str | None:
         return USER_QUERY_AFTER_CARD_HINT
     if code in RESEARCH_LATER_CODES:
         return RESEARCH_LATER_HINT
-    if code == "UNEXPECTED_SURFACE" and (res.get("step") == "collect" or (
-            res.get("step") in ("approve", "auto") and res.get("confirm_clicked"))):
-        return SURFACE_RESEARCH_HINT   # it ended a research wait (exit code unchanged)
+    if code == "UNEXPECTED_SURFACE":   # exit code unchanged (3)
+        if res.get("step") == "collect" or (res.get("step") in ("approve", "auto") and res.get("confirm_clicked")):
+            return SURFACE_RESEARCH_HINT   # it ended a research wait
+        return SURFACE_HINT
     if code == "RELAY_NO_WORKER":
         return RELAY_NO_WORKER_HINT
     if code == "PLAN_CARD_STALE":
@@ -356,8 +375,8 @@ def failure_hint(res: dict, code: str) -> str | None:
     if res.get("step") in ("plan", "edit"):
         return PLAN_STEP_HINT
     if res.get("step") == "auto" and not conversation_id_from_url(res.get("conversation_url")):
-        return ("nothing was saved, and the run bound no conversation of its own; run `auto` again (or a new job) "
-                "when no other job is driving the Gemini app")
+        return ("nothing was saved, and the run bound no conversation of its own; `auto` may be run again (it opens a "
+                "new chat of its own)")
     return MISMATCH_HINT
 
 
@@ -2383,9 +2402,7 @@ def _refuse_if_worker_running(job_dir: Path, job: dict | None, rec: dict) -> Non
         die("this job's detached research worker may still be running, but no worker pid can be established "
             "(relay/started.json is missing or malformed and job.json records none)", 2, code="JOB_WORKER_RUNNING",
             job_id=job_id, worker_pid=None,
-            hint="nothing was changed. Its tracer is left running until the worker writes this step's result or its "
-                 "own time limit ends; once no relay worker of this job runs, start a new job (a new job id); it can fetch "
-                 "the research of this conversation with `collect --url <its conversation URL>`")
+            hint=WORKER_NO_PID_HINT)
 
 
 def _refuse_if_fg_violated(job_dir: Path, job: dict) -> None:
@@ -3084,9 +3101,7 @@ def _worker_may_run_without_record(job_dir: Path, job: dict, step: str, seq: int
     die(f"the {step} relay left a worker log but no relay/started.json or result.json (agy exit code {rc}): a "
         "research worker may be running with no recorded pid", 2, code="JOB_WORKER_RUNNING",
         job_id=job.get("job_id") or job_dir.name, worker_pid=None, agy_rc=rc, step=step, seq=seq,
-        hint="nothing was changed and its tracer is left running until the worker writes this step's result or its own "
-             "time limit ends. Once no relay worker of this job runs, start a new job (a new job id); it can fetch "
-             "the research of this conversation with `collect --url <its conversation URL>`")
+        hint=WORKER_NO_PID_HINT)
 
 
 def cmd_approve(a) -> int:

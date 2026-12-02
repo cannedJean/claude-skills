@@ -41,7 +41,7 @@ it (`research_started` false; a driver without the field counts as false). appro
   allow_missing_confirm   approve: keep going when the plan card has no active start button (collect: always)
 
 Conversation identity: the Gemini app has one page that every driver shares. approve/collect refuse with
-CONVERSATION_MISMATCH when the probe could not settle the page on resume_url's conversation, and a report counts as
+CONVERSATION_MISMATCH when the page does not show resume_url's conversation (no step navigates), and a report counts as
 completed only when the same driver run printed its `[REPORT_PROVENANCE]` line (the conversation the report was
 extracted from) and that conversation is resume_url's (auto: the new chat the driver pinned). No provenance ->
 REPORT_PROVENANCE_MISSING; a report file left over from an earlier run is never accepted on its own.
@@ -196,11 +196,14 @@ DRIVER_ERROR_HINT = ("the driver reported this code (see its details and the std
                      "that already sent a prompt or feedback is never re-run")
 _CONVERSATION_PATH_RE = re.compile(r"(?:^|/)app/([A-Za-z0-9_-]+)(?:/|$)", re.IGNORECASE)   # same parser as the driver
 _GEMINI_HOSTS = ("gemini.google.com",)
-MISMATCH_HINT = ("nothing was accepted from it. The research keeps running in its own conversation: when no other job "
-                 "is driving the Gemini app, the caller collects this job again (one job drives the app at a time)")
-PLAN_MISMATCH_HINT = ("the shared Gemini page moved to another conversation during this step; nothing from it was used. "
-                      "The caller repeats the step once no other job is driving the Gemini app (plan: the job has no reviewed "
-                      "plan yet; edit: the reviewed plan is unchanged unless prompt_sent is true)")
+# no step navigates to a conversation: edit / approve / collect work only while the app still shows the job's one
+NOT_SHOWN = ("works only while the hidden Gemini app still shows the job's conversation (no step navigates to it); if "
+             "another job's plan or `app close` replaced it, the job cannot continue: the caller starts a new job")
+MISMATCH_HINT = ("nothing was accepted from it. The research keeps running in its own conversation on Gemini's side "
+                 "(the user can read it in the Gemini app). collect " + NOT_SHOWN)
+PLAN_MISMATCH_HINT = ("the hidden Gemini app showed another conversation during this step; nothing from it was used. "
+                      "plan: the job has no reviewed plan yet, a repeated plan opens a new chat of its own. edit: the "
+                      "reviewed plan is unchanged unless prompt_sent is true; edit " + NOT_SHOWN)
 PLAN_DEADLINE = 420
 RESEARCH_DEADLINE_MARGIN = 180   # approve / collect: the driver is killed at timeout + this (setup, start, extraction)
 REPORT_TIMEOUT = 1200
@@ -220,7 +223,7 @@ FAILURES = [
     ("UIA_DRIVER_NOT_IMPLEMENTED", "UIA_DRIVER_NOT_IMPLEMENTED", 3,
      "the Windows UI Automation driver is not installed yet: nothing was sent to Gemini; report it, do not retry"),
     ("Could not find a gemini.google.com page", "GEMINI_PAGE_NOT_FOUND", 3,
-     "the Gemini window is not on gemini.google.com (not signed in?); the user signs in (start it with --show)"),
+     "the Gemini window is not on gemini.google.com (not signed in?); the user signs in with `deep_research.py signin`"),
     ("Could not activate 'Deep Research' mode", "DEEP_RESEARCH_TOGGLE_NOT_FOUND", 3, "the Tools menu did not offer Deep Research; UI changed or the account lacks it"),
     ("safety/keyword filter blocked", "SAFETY_BLOCKED", 2, "Gemini refused the prompt; the caller must rephrase in a new job"),
     ("Research Plan confirmation button did not appear", "PLAN_TIMEOUT", 2,
@@ -228,7 +231,7 @@ FAILURES = [
     ("Deep Research did not finish within", "REPORT_TIMEOUT", 2, "the research keeps running in the app; a collect step later fetches the report"),
     ("No active '연구 시작'", "NO_CONFIRM_BUTTON", 2, "the plan card has no active start button (countdown fired, already started, or wrong conversation)"),
     ("Stdin closed while waiting", "DRIVER_STDIN_WAIT", 3, "the driver entered its stdin review loop; relay mode never asks for it"),
-    ("Timeout 30000ms exceeded", "UI_SELECTOR_TIMEOUT", 3, "a page element did not appear: most often not signed in; the user signs in (start it with --show)"),
+    ("Timeout 30000ms exceeded", "UI_SELECTOR_TIMEOUT", 3, "a page element did not appear: most often not signed in; the user signs in with `deep_research.py signin`"),
     ("Timeout 20000ms exceeded", "UI_SELECTOR_TIMEOUT", 3, "the tools button did not appear; UI changed or not signed in"),
 ]
 
@@ -747,7 +750,7 @@ def probe_conversation_mismatch(req, probe_info):
     want = conversation_id_from_url(req.get("resume_url"))
     got = conversation_id_from_url(probe_info.get("url"))
     if want and got != want:
-        return f"the page did not settle on this job's conversation {want} (it is on {got or probe_info.get('url') or 'unknown'})"
+        return f"the page does not show this job's conversation {want} (it is on {got or probe_info.get('url') or 'unknown'})"
     return None
 
 
@@ -855,7 +858,7 @@ def do_step(job, req, relay_dir, result_path):
         argv += ["--step", "edit", "--resume-url", req["resume_url"]] + text_arg(feats, "edit_prompt_file", "--edit-prompt-file", "--edit-prompt", req["feedback_file"], "feedback")
         deadline = int(req.get("deadline") or PLAN_DEADLINE)
         allow_missing = True
-        probe_info = probe_page(req, py, job=job)   # settles the tab on the conversation first (the driver's own goto + 2.5 s is a race); errors are only reported
+        probe_info = probe_page(req, py, job=job)   # a read-only look first (no navigation); errors are only reported
     elif step == "auto":
         if not req.get("prompt_file") or not req.get("output"):
             raise Fail("BAD_REQUEST", "auto needs prompt_file and output", 5)
@@ -873,15 +876,14 @@ def do_step(job, req, relay_dir, result_path):
         deadline = timeout + RESEARCH_DEADLINE_MARGIN
         allow_missing = True if step == "collect" else bool(req.get("allow_missing_confirm"))
         if step == "approve":
-            # settle the tab on the conversation and make sure the card the caller approved is the one on screen
+            # the page must show the job's conversation, and the card the caller approved must be the one on screen
             probe_info = probe_page(req, py, job=job)
             if not probe_info.get("error"):
                 why = probe_conversation_mismatch(req, probe_info)
                 if why:   # the start button on screen belongs to another conversation: never click it
                     res = base_result(req)
                     res.update({"status": "error", "code": "CONVERSATION_MISMATCH", "exit_code": 2, "probe": probe_info,
-                                "message": why, "hint": "another job or the user is driving the shared Gemini page, or the "
-                                "conversation no longer exists; nothing was clicked. The caller approves again when the app is free"})
+                                "message": why, "hint": "nothing was clicked; the plan still awaits approval. approve " + NOT_SHOWN})
                     write_result(result_path, res)
                     return res, 2
                 if not probe_info.get("active_confirm"):
@@ -913,8 +915,7 @@ def do_step(job, req, relay_dir, result_path):
             if why:
                 res = base_result(req)
                 res.update({"status": "error", "code": "CONVERSATION_MISMATCH", "exit_code": 2, "probe": probe_info,
-                            "message": why, "hint": "another job or the user is driving the shared Gemini page, or the "
-                            "conversation no longer exists; " + MISMATCH_HINT})
+                            "message": why, "hint": MISMATCH_HINT})
                 write_result(result_path, res)
                 return res, 2
             if collect_would_start(probe_info):

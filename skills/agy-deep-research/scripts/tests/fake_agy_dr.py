@@ -169,7 +169,7 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
 
     if scenario == "approve_page_moved_worker":   # refused before any click (confirm_clicked false)
         write_json_atomic(result_file, error_result(req, "CONVERSATION_MISMATCH",
-                                                    "the page did not settle on this job's conversation (it is on foreign_conv_999)",
+                                                    "the page does not show this job's conversation (it is on foreign_conv_999)",
                                                     confirm_clicked=False))
         return 0
 
@@ -341,7 +341,7 @@ def main(argv=None) -> int:
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "approve_page_moved":
             dr_payload = error_result(req, "CONVERSATION_MISMATCH",
-                                      "the page did not settle on this job's conversation (it is on foreign_conv_999)")
+                                      "the page does not show this job's conversation (it is on foreign_conv_999)")
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "confirm_missing":
             dr_payload = error_result(req, "CONFIRM_MISSING", "no active '연구 시작' button on the conversation")

@@ -115,7 +115,7 @@ $DR auto --job quick-scan --prompt-file prompt.md --goal-file goal.md --out ./re
 | `PLAN_CARD_STALE` (2) | The card on screen is not the reviewed, startable one; nothing was clicked; the plan awaits approval again | Read the plan again with `edit`, or a new job. Never approve blind |
 | `PLAN_CHANGED` / `CONFIRM_MISSING` (2) | Card count or start button differs from the reviewed plan; nothing was clicked; the job is left in `error` | `status`: if a research runs there, `collect` later; else a new job |
 | `RESEARCH_TIMEOUT` / `RESEARCH_STALLED` / `RECOVERY_UNAVAILABLE` / `RESEARCH_NOT_STARTED` / `REPORT_EMPTY` / `ALREADY_STARTED` (2) | The research may still be running or finished | Tell the user; `collect` later (never approve again) |
-| `UNEXPECTED_SURFACE` (3) | A dialog or settings page opened inside the hidden instance | Tell the user; `collect` later; [references/troubleshooting.md](references/troubleshooting.md) |
+| `UNEXPECTED_SURFACE` (3) | A dialog or settings page opened inside the hidden instance; no command closes it | Tell the user; after a research `collect` later; `app close` ends the job too. [references/troubleshooting.md](references/troubleshooting.md) |
 | `FOREGROUND_INVARIANT_VIOLATED` (2) | The tool's Gemini took focus or showed a window | Job spent: tell the user; new job only after the cause is known |
 | `FOREGROUND_UNMEASURED` (2) | The R6 tracer could not measure the step | Nothing from it is used; fix the environment (`reason`), then repeat |
 | `JOB_WORKER_RUNNING` (2) | This job's research worker still runs | Wait, or `collect` (it streams the worker); nothing was changed |
