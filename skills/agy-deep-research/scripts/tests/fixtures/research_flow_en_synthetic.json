@@ -202,8 +202,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -211,9 +212,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -528,8 +529,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -537,9 +539,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -869,8 +871,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -878,9 +881,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1227,8 +1230,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1236,9 +1240,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1590,8 +1594,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1599,9 +1604,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1958,8 +1963,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -1967,9 +1973,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -2331,8 +2337,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -2340,9 +2347,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -2709,8 +2716,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -2718,9 +2726,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3094,8 +3102,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3103,9 +3112,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3486,8 +3495,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3495,9 +3505,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3885,8 +3895,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -3894,9 +3905,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -4291,8 +4302,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -4300,9 +4312,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -4702,8 +4714,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -4711,9 +4724,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -5129,8 +5142,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -5138,9 +5152,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -5553,8 +5567,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -5562,9 +5577,9 @@
                "ct": "Button",
                "name": "Open mode picker, Neon mode in use",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ]
               },
               {

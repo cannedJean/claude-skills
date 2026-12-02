@@ -186,7 +186,9 @@
                "ct": "Button",
                "name": "Upload and tools",
                "patterns": [
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -202,7 +204,9 @@
                "ct": "Button",
                "name": "Open mode picker: Pro",
                "patterns": [
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {

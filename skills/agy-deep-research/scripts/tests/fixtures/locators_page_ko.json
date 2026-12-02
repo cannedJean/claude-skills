@@ -186,7 +186,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {
@@ -202,7 +204,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기: Pro",
                "patterns": [
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ]
               },
               {

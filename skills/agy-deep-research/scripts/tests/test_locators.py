@@ -691,7 +691,7 @@ class LocatorReviewFixTests(unittest.TestCase):
     def _composer_spec(self):
         spec = _spec()
         # distractor outside the composer box, prompt wrapped in an inner group
-        _add(spec, "composer_outer", _btn("tools_distractor", "업로드 및 도구"))
+        _add(spec, "composer_outer", _btn("tools_distractor", "업로드 및 도구", patterns=("expand",)))
         comp = _get(spec, "composer")
         prompt = comp["children"].pop(0)
         comp["children"].insert(0, {"id": "prompt_wrap", "ct": "Group", "children": [prompt]})
@@ -718,7 +718,7 @@ class LocatorReviewFixTests(unittest.TestCase):
     # ---- T6: patterns / role / ct filters -------------------------------------
     def test_patterns_filter_excludes_nodes_without_pattern(self):
         spec = _spec()
-        _add(spec, "composer", _btn("tools_noinvoke", "업로드 및 도구", patterns=()))
+        _add(spec, "composer", _btn("tools_noexpand", "업로드 및 도구", patterns=("invoke",)))
         self.assertEqual(_ids("tools", _ctx(spec)), ["b_tools"])
 
     def test_role_filter_excludes_wrong_role(self):
@@ -906,6 +906,29 @@ class LocatorReviewFixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             locs = locators.load_locators(BUNDLED, Path(tmp) / "absent.json")
         self.assertIn("send", locs["locators"])
+
+
+class LiveComposerPatternTests(unittest.TestCase):
+    """Measured live (app 1.21.1): the menu buttons expose expand/collapse, not invoke."""
+
+    def test_menu_buttons_resolve_with_live_pattern_sets(self):
+        spec = _spec()
+        comp = _get(spec, "composer")
+        prompt = next(c for c in comp["children"] if c.get("ct") == "Edit")
+        expand = ["collapse", "default_action", "expand"]
+        comp["children"] = [
+            prompt,
+            _btn("live_tools", "업로드 및 도구", patterns=expand),
+            _btn("live_mode", "모드 선택 도구 열기, 현재 Neon 모드 사용 중", patterns=expand),
+            _btn("live_share", "화면 공유", patterns=expand),
+            _btn("live_mic", "음성기록 (^⇧D)", patterns=["default_action", "toggle"]),
+            _btn("live_chat", "채팅", patterns=["default_action", "toggle"]),
+            _btn("live_task", "태스크", patterns=["default_action", "toggle"]),
+            _btn("live_temp", "임시 채팅 사용 설정", patterns=["default_action", "invoke"]),
+        ]
+        ctx = _ctx(spec)
+        self.assertEqual(_ids("tools", ctx), ["live_tools"])
+        self.assertEqual(_ids("mode_button", ctx), ["live_mode"])
 
 
 if __name__ == "__main__":

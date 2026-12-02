@@ -211,8 +211,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -221,9 +222,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -499,8 +500,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -509,9 +511,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -796,8 +798,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -806,9 +809,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1084,8 +1087,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1094,9 +1098,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1407,8 +1411,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1417,9 +1422,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1856,8 +1861,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -1866,9 +1872,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2281,8 +2287,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2291,9 +2298,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2611,8 +2618,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2621,9 +2629,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2950,8 +2958,9 @@
                "ct": "Button",
                "name": "업로드 및 도구",
                "patterns": [
-                "expand",
-                "invoke"
+                "collapse",
+                "default_action",
+                "expand"
                ],
                "children": []
               },
@@ -2960,9 +2969,9 @@
                "ct": "Button",
                "name": "모드 선택 도구 열기, 현재 Neon 모드 사용 중",
                "patterns": [
-                "expand",
                 "collapse",
-                "invoke"
+                "default_action",
+                "expand"
                ],
                "children": []
               },
