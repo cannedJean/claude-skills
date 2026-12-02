@@ -442,7 +442,9 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                     continue
                 if REPORT_START in line:
                     run.in_report = True   # the report may quote anything: no control line counts after this
-                if not run.in_report and run.conversation is None and line.lstrip().startswith(CONVERSATION_PREFIX):
+                if run.in_report:
+                    continue   # the report body may quote any control line: none of them counts
+                if run.conversation is None and line.lstrip().startswith(CONVERSATION_PREFIX):
                     conv = parse_conversation_line(line)
                     if conv:
                         run.conversation = conv
@@ -615,8 +617,11 @@ def parse_provenance(stdout):
 
 def parse_research_meta(stdout):
     """The whitelisted, scrubbed fields of the driver's LAST `[RESEARCH_META] {...}` line before the report block
-    (the report body may quote anything) -> dict (empty when there is none)."""
-    for line in reversed(before_report(stdout or "").splitlines()):
+    and after the last `--- [Research Plan] ---` block (auto: Gemini's plan text may quote anything, as may the
+    report body) -> dict (empty when there is none)."""
+    lines = before_report(stdout or "").splitlines()
+    ends = [i for i, ln in enumerate(lines) if ln.strip() == PLAN_BLOCK_END]
+    for line in reversed(lines[ends[-1] + 1:] if ends else lines):
         s = line.strip()
         if not s.startswith(RESEARCH_META_PREFIX):
             continue

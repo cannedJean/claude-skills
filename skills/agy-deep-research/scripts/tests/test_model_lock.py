@@ -53,13 +53,17 @@ class TestModelLock(DriverHarness):
                 def make(args, t=tree):
                     return rdr.DriverParts(host=self.host, open_tree=lambda s: t, locs=locs(),
                                            step_config=cfg(max_wait_s=60, approve_verify_s=5))
-                with patch.object(rdr.steps, "select_mode") as sm,                         patch.object(rdr.steps, "ensure_fresh_chat") as fresh:
+                with patch.object(rdr.steps, "select_mode") as sm, \
+                        patch.object(rdr.steps, "ensure_fresh_chat") as fresh:
                     rc, out, err = self.run_main(["--step", step, "--resume-url", BOUND], factory=make)
                 self.assertEqual(rc, 2, (out, err))   # the fixture never starts a research
                 sm.assert_not_called()
                 fresh.assert_not_called()
                 self.assertEqual(self.mode_acts(tree), [])
-                self.assertEqual([a for a in acts(tree) if a[1] != "plan1_start"], [])
+                starts = [a for a in acts(tree) if a[1].endswith("_start")]
+                # approve invokes the reviewed card's start once; collect never invokes any card's start
+                self.assertEqual(starts, [("act", "plan1_start", "invoke")] if step == "approve" else [])
+                self.assertEqual([a for a in acts(tree) if a not in starts], [])
 
     def test_edit_step_does_not_touch_model(self):
         tree = AutoTree(load("plan_flow_edit_two_cards.json"))

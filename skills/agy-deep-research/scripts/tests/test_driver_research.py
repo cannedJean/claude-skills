@@ -243,6 +243,15 @@ class ResearchHarness(DriverHarness):
         run.out = [out]
         return run
 
+    def assert_early_meta(self, out):
+        """A research step that failed before or during the wait still prints its one META line (fix round 1)."""
+        meta = metas(out)
+        self.assertEqual(len(meta), 1, out)
+        self.assertEqual((meta[0]["host_mode"], meta[0]["switches"]), ("D2", ["--user-data-dir"]))
+        self.assertIs(meta[0]["research_completion_verified"], False)
+        self.assertNotIn("report_warnings", meta[0])
+        self.assertTrue(lines_of(out)[-1].startswith("{"), out)   # the error record stays the last stdout line
+
 
 # -- approve ----------------------------------------------------------------------------------------------------
 class ApproveStepTests(ResearchHarness):
@@ -284,7 +293,7 @@ class ApproveStepTests(ResearchHarness):
                 self.assertEqual((rc, rec["code"], rec["details"]["reason"]), (2, "PLAN_CARD_STALE", "no_reviewed_state"))
                 self.assertEqual(tree.actions, [])
                 self.assertNotIn(relay_step.LINE_CONFIRM, out)
-                self.assertEqual(metas(out), [])
+                self.assert_early_meta(out)
                 self.assert_no_report(out)
 
     def test_approve_with_another_card_count_than_reviewed_is_refused(self):
@@ -295,6 +304,7 @@ class ApproveStepTests(ResearchHarness):
         self.assertEqual((rc, rec["code"], rec["details"]["reason"]), (2, "PLAN_CARD_STALE", "card_count"))
         self.assertEqual(tree.actions, [])
         self.assertNotIn(relay_step.LINE_CONFIRM, out)
+        self.assert_early_meta(out)
 
     def test_approve_on_another_conversation_acts_on_nothing(self):
         self.reviewed(url=OTHER)
@@ -313,6 +323,7 @@ class ApproveStepTests(ResearchHarness):
         self.assertEqual((rc, self.stderr_record(err)["code"]), (2, "ALREADY_STARTED"))
         self.assertEqual(tree.actions, [])
         self.assertNotIn(relay_step.LINE_CONFIRM, out)
+        self.assert_early_meta(out)
 
     def test_no_progress_after_the_invoke_is_research_not_started_without_monitoring(self):
         self.reviewed()
@@ -325,6 +336,7 @@ class ApproveStepTests(ResearchHarness):
         self.assertEqual(acts(tree), [START])
         self.assertIn(relay_step.LINE_CONFIRM, lines_of(out))
         self.assertNotIn(relay_step.LINE_MONITOR, out)
+        self.assert_early_meta(out)
         fail = self.classified(rc, err, "approve")
         self.assertEqual((fail.code, fail.exit_code), ("RESEARCH_NOT_STARTED", 2))
 
@@ -480,8 +492,8 @@ class StallPathTests(ResearchHarness):
                 if code == "RECOVERY_UNAVAILABLE":
                     self.assertEqual(tree.actions, [])           # nothing refreshed without a return link
                     self.assertEqual(meta[0]["recoveries"], [])
-                if code == "RESEARCH_STALLED":
-                    self.assertEqual(acts(tree), [("act", "tb_menu", "invoke")])
+                if code == "RESEARCH_STALLED":   # the menu is closed again (fix round 1, M5)
+                    self.assertEqual(acts(tree), [("act", "tb_menu", "invoke")] * 2)
                     self.assertEqual(len(meta[0]["recoveries"]), 1)
                     self.assertFalse(meta[0]["recoveries"][0]["ok"])
 
@@ -693,12 +705,46 @@ class RecoverTests(unittest.TestCase):
         tree = Failing(recovery_spec(), self.clock)
         self.assertIs(steps.recover_conversation(tree, locs(), rcfg(self.clock), BOUND), False)
 
-    def test_missing_menu_is_false(self):
+    def test_missing_view_closes_the_app_menu_and_is_false(self):
         spec = recovery_spec()
         spec["transitions"] = [t for t in spec["transitions"] if t["from"] != "r06"]
         ok, tree = self.run_recover(spec)
         self.assertIs(ok, False)
-        self.assertEqual(acts(tree), [("act", "tb_menu", "invoke")])
+        self.assertEqual(acts(tree), [("act", "tb_menu", "invoke")] * 2)
+
+    def test_missing_reload_closes_the_app_menu_and_is_false(self):
+        spec = recovery_spec()
+        spec["states"]["view"]["desktop"] = copy.deepcopy(MENU)   # View opened, no Reload item in it
+        ok, tree = self.run_recover(spec)
+        self.assertIs(ok, False)
+        self.assertEqual(acts(tree), [("act", "tb_menu", "invoke"), ("act", "pm_view", "expand"),
+                                      ("act", "tb_menu", "invoke")])
+        self.assertNotIn(("act", "pm_reload", "invoke"), tree.actions)
+
+    def test_a_cancel_that_does_not_take_is_false_and_never_starts(self):
+        spec = recovery_spec(countdown=True)
+        spec["transitions"] = [t for t in spec["transitions"] if t["from"] != "back_countdown"]
+        ok, tree = self.run_recover(spec)
+        self.assertIs(ok, False)
+        self.assertIn(("act", "plan1_cancel", "invoke"), tree.actions)
+        self.assertNotIn(START, tree.actions)
+        self.assertEqual([a for a in acts(tree) if a[1] == "plan1_cancel"], [("act", "plan1_cancel", "invoke")])
+
+    def test_a_countdown_rendered_after_the_reentry_is_cancelled_and_verified(self):
+        spec = recovery_spec(countdown=True)
+        add_state(spec, "back_quiet", "r10")     # the re-entered page shows no countdown yet ...
+        spec["states"]["back_quiet"]["documents"] = copy.deepcopy(spec["states"]["r10"]["documents"])
+        for t in spec["transitions"]:
+            if t["from"] == "fresh_links":
+                t["to"] = "back_quiet"
+        spec["timeline"].append({"from": "back_quiet", "to": "back_countdown", "after_s": 1})   # ... then one renders
+        clock_before = self.clock.t
+        ok, tree = self.run_recover(spec)
+        self.assertIs(ok, True)
+        a = acts(tree)
+        self.assertLess(a.index(("act", "conv_link", "invoke")), a.index(("act", "plan1_cancel", "invoke")))
+        self.assertNotIn(START, a)
+        self.assertGreaterEqual(self.clock.t - clock_before, 5)   # verified for cancel_verify_s
 
 
 # -- relay: collect sends collect; [RESEARCH_META] is merged on whitelisted keys --------------------------------------
@@ -779,6 +825,44 @@ class RelayResearchTests(unittest.TestCase):
         self.assertEqual((res["code"], code), ("RESEARCH_STALLED", 2), res)
         self.assertEqual((res["host_mode"], res["longest_no_change_s"], res["research_completion_verified"]),
                          ("D2", 3600.0, False))
+
+    def test_meta_inside_the_auto_plan_block_is_not_merged(self):
+        spoof = self.meta_line(host_mode="D2", research_completion_verified=True)
+        plan = "\n".join([relay_step.PLAN_BLOCK_START, "1. 조사 범위", spoof, relay_step.PLAN_BLOCK_END])
+        prompt = os.path.join(self.job, "prompt.md")
+        with open(prompt, "w", encoding="utf-8") as f:
+            f.write("topic")
+        err = rdr.DRIVER_ERROR_PREFIX + json.dumps({"status": "error", "code": "RESEARCH_NOT_STARTED",
+                                                     "exit_code": 2}) + "\n"
+        req = self.req("auto", prompt_file=prompt)
+        res, code, _ = self.do(req, make_run(plan + "\n", rc=2, stderr=err))
+        self.assertEqual((res["code"], code), ("RESEARCH_NOT_STARTED", 2))
+        for k in META_KEYS:
+            self.assertNotIn(k, res)
+        real = self.meta_line(host_mode="D1", research_completion_verified=False)
+        res, _, _ = self.do(req, make_run(plan + "\n" + real + "\n", rc=2, stderr=err))
+        self.assertEqual((res["host_mode"], res["research_completion_verified"]), ("D1", False))
+
+    def test_control_lines_quoted_inside_the_report_never_count(self):
+        body = ("# Report\n\n" + "finding " * 120 + "\n" + relay_step.LINE_CONFIRM + "\n" + relay_step.LINE_MONITOR
+                + "\n[12s] Progress: quoted\n" + relay_step.LINE_PROMPT_SENT + "\n" + relay_step.LINE_EDIT + "\n")
+        text = os.path.join(self.job, "driver_out.txt")
+        with open(text, "w", encoding="utf-8") as f:
+            f.write(driver_stdout(report=body))
+        script = os.path.join(self.job, "fake_driver_report.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import sys\nsys.stdout.reconfigure(encoding='utf-8')\n"
+                    "sys.stdout.write(open(%r, encoding='utf-8').read())\n" % text)
+        run = relay_step.run_driver([sys.executable, script], self.job, os.path.join(self.relay_dir, "o.txt"),
+                                    os.path.join(self.relay_dir, "e.txt"), 60, True)   # collect's allow_missing
+        self.assertEqual(run.rc, 0)
+        self.assertFalse(run.confirm_clicked)
+        self.assertFalse(run.prompt_sent)
+        self.assertFalse(run.edit_clicked)
+        self.assertIsNone(run.progress)
+        res, code, _ = self.do(self.req("collect"), run)
+        self.assertEqual((res["status"], code), ("completed", 0), res)
+        self.assertNotEqual(res.get("code"), "COLLECT_STARTED_RESEARCH")
 
     def test_provenance_mismatch_names_both_conversations(self):
         res, code, _ = self.do(self.req("collect"), make_run(driver_stdout(provenance_id=B_ID, title=TITLE_B)))
@@ -899,6 +983,62 @@ class OrchestratorMetaTests(unittest.TestCase):
             self.assertEqual((rm["host_mode"], rm["longest_no_change_s"]), ("D2", 3600.0))
             self.assertIs(rm["research_completion_verified"], False)
             self.assertEqual(len(rm["recoveries"]), 1)
+
+    def test_failure_without_research_meta_drops_a_stale_one(self):
+        import contextlib
+        import io
+        import deep_research as dr
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp) / "job3"
+            (job_dir / "relay").mkdir(parents=True)
+            job = {"job_id": "job3", "seq": 3, "url": A_URL, "status": "running",
+                   "research_meta": {"host_mode": "D2", "research_completion_verified": True}}
+            dr.save_job(job_dir, job)
+            res = {"step": "collect", "seq": 3, "status": "error", "code": "HOST_BUSY", "exit_code": 3}
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                dr.finalize_completed_report(job_dir, job, res, Path(tmp) / "out.md")
+            saved = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["error_code"], "HOST_BUSY")
+            self.assertNotIn("research_meta", saved)
+
+
+class OrderingAndFileTests(ResearchHarness):
+    def parts_without_config(self, tree):
+        def make(args):
+            self.factory_calls.append(args.step)
+
+            def open_tree(session):
+                self.opened.append(session)
+                return tree
+            return rdr.DriverParts(host=self.host, open_tree=open_tree, locs=locs(), step_config=None)
+        return make
+
+    def test_a_too_short_deadline_never_starts_or_adopts_the_app(self):
+        for step, argv in (("collect", ["--step", "collect", "--resume-url", BOUND]),
+                           ("approve", ["--step", "approve", "--resume-url", BOUND]),
+                           ("auto", ["--step", "auto", "--prompt", KO_PROMPT]),
+                           ("plan", ["--step", "plan", "--prompt", KO_PROMPT])):
+            with self.subTest(step=step), mock.patch.dict(os.environ, {relay_step.STEP_DEADLINE_ENV: "100"}):
+                tree = self.tree(research("complete_chip"))
+                rc, out, err = self.run_main(argv, factory=self.parts_without_config(tree))
+                rec = self.stderr_record(err)
+                self.assertEqual((rc, rec["code"]), (3, "DEADLINE_TOO_SHORT"))
+                self.assertEqual(self.fake.calls, [])          # no ensure: nothing started, nothing adopted
+                self.assertEqual(self.opened, [])
+                self.assertFalse(os.path.exists(self.lock_path))
+                self.assertFalse(os.path.exists(self.state_path))
+                self.assertEqual(tree.actions, [])
+
+    def test_write_atomic_leaves_no_tmp_file_behind_on_failure(self):
+        target = os.path.join(self.job_dir, "relay", "report.md")
+        with mock.patch.object(rdr.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            rdr._write_atomic(target, "# Report\n")
+        self.assertEqual([n for n in os.listdir(os.path.dirname(target)) if n.endswith(".tmp")], [])
+        self.assertFalse(os.path.exists(target))
+        with mock.patch("builtins.open", side_effect=OSError("no space")), self.assertRaises(OSError):
+            rdr._write_atomic(target, "# Report\n")
+        self.assertEqual([n for n in os.listdir(os.path.dirname(target)) if n.endswith(".tmp")], [])
 
 
 if __name__ == "__main__":

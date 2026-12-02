@@ -350,6 +350,8 @@ def fail_job(job_dir: Path, job: dict, res: dict, code: str, msg: str, exit_code
         job["error_message"] = msg
         if research_meta(res):
             job["research_meta"] = research_meta(res)
+        else:   # an earlier run's research meta never describes this failure
+            job.pop("research_meta", None)
         if highlights is not None:
             job["progress_highlights"] = highlights
     save_job(job_dir, job)

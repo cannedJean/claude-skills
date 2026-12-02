@@ -678,6 +678,7 @@ class StepRun:
     job: JobFiles
     session: Any
     host: Any = None
+    meta_printed: bool = False
 
 
 def _hook_block(payload: dict) -> None:
@@ -766,9 +767,16 @@ def _write_atomic(path: str, text: str) -> None:
     out = os.path.abspath(path)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = "%s.%d.tmp" % (out, os.getpid())
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    os.replace(tmp, out)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _switches(run: StepRun) -> Optional[list]:
@@ -780,6 +788,7 @@ def _switches(run: StepRun) -> Optional[list]:
 
 
 def _print_meta(run: StepRun, complete: bool, longest, recoveries, warnings: Optional[list] = None) -> None:
+    run.meta_printed = True
     meta = {"host_mode": run.session.mode, "switches": _switches(run), "longest_no_change_s": longest,
             "recoveries": list(recoveries or []),
             # spec 23.2: the D1 fallback (no switches) is "research completion not verified"
@@ -836,6 +845,23 @@ def _approve_and_report(run: StepRun, url: str, expect_cards: int) -> None:
     _research_to_report(run, url)
 
 
+def _research_step(fn):
+    """approve / collect / auto print their one `[RESEARCH_META]` line on every exit: a failure before the wait
+    (PLAN_CARD_STALE, ALREADY_STARTED, RESEARCH_NOT_STARTED, a plan error of auto, ...) prints the fields known
+    by then (host_mode, switches) with research_completion_verified false, before the error record."""
+    def step(run: StepRun) -> None:
+        try:
+            fn(run)
+        except Exception:
+            if not run.meta_printed:
+                _print_meta(run, False, None, None)
+            raise
+    step.__name__ = fn.__name__
+    step.__doc__ = fn.__doc__
+    return step
+
+
+@_research_step
 def step_approve(run: StepRun) -> None:
     url = run.args.resume_url
     st = run.job.state()
@@ -846,6 +872,7 @@ def step_approve(run: StepRun) -> None:
     _approve_and_report(run, url, st["cards"])
 
 
+@_research_step
 def step_collect(run: StepRun) -> None:
     url = run.args.resume_url
     steps.bind_conversation(run.tree, url)
@@ -853,6 +880,7 @@ def step_collect(run: StepRun) -> None:
     _research_to_report(run, url)
 
 
+@_research_step
 def step_auto(run: StepRun) -> None:
     url, res = _new_plan(run)   # no plan review hook: auto approves the plan it just made (spec 21.1)
     _approve_and_report(run, url, res["cards"])
@@ -916,15 +944,16 @@ def main(argv=None, driver_factory=None):
         log("Notice: --show is ignored; this step runs on the hidden desktop only")
     try:
         parts = (driver_factory or default_driver_factory)(args)
+        # the timeouts first: a deadline too short for this step (DEADLINE_TOO_SHORT) never starts or adopts the app
+        cfg = parts.step_config if parts.step_config is not None else default_step_config(args.step,
+                                                                                          timeout_s=args.timeout)
         job = JobFiles(args.job_dir)
         with parts.host.lock():
             session = parts.host.ensure(job.pinned_mode(parts.host.load_state()))
             log(f"Gemini host ready: mode={session.mode} reason={session.reason or '-'}")
             tree = _WatchedTree(parts.open_tree(session), args.step)
             run = StepRun(args, tree, parts.locs if parts.locs is not None else load_bundled_locators(),
-                          parts.step_config if parts.step_config is not None
-                          else default_step_config(args.step, timeout_s=args.timeout),
-                          job, session, parts.host)
+                          cfg, job, session, parts.host)
             handler(run)
             try:   # bookkeeping only: the step already acted and printed its result
                 parts.host.touch(job.job_id())

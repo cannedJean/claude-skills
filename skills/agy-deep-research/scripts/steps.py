@@ -1169,7 +1169,9 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     opened if closed, the return link (an enabled, on-screen Hyperlink inside a navigation landmark whose URL VALUE
     equals `url` exactly; names never read) is retried for RETURN_LINK_WAIT_S and invoked, the document must re-bind
     to exactly `url`, a running plan countdown seen right after the re-entry is cancelled at once (spec 20-8), and
-    the sidebar is closed again if this opened it.
+    the sidebar is closed again if this opened it. The countdown check watches the re-bound document for
+    cancel_verify_s (a countdown that renders late is cancelled too) and fails (False) when a `취소` is still there.
+    A failed recovery closes the app menu it opened (best effort).
 
     Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3). Returns False
     when a step of the sequence cannot be done (menu or link missing, a backend error, the reload never shows the
@@ -1193,10 +1195,12 @@ def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     _act(tree, resolve("app_menu", _menu_ctx(tree, locs))[0], ("invoke", "expand"), "app_menu")
     view = _wait_for(cfg, cfg.ui_timeout_s, lambda: _try(_menu_ctx(tree, locs), "app_menu_view"))
     if not view:
+        _close_app_menu(tree, locs)
         return False
     _act(tree, view[0], ("expand", "invoke", "default_action"), "app_menu_view")
     reload_ = _wait_for(cfg, cfg.ui_timeout_s, lambda: _try(_menu_ctx(tree, locs), "app_menu_reload"))
     if not reload_:
+        _close_app_menu(tree, locs)
         return False
     _act(tree, reload_[0], ("invoke", "default_action"), "app_menu_reload")
 
@@ -1236,15 +1240,41 @@ def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     back = _wait_for(cfg, cfg.bind_timeout_s, rebound)
     if back is None:
         raise StepError("CONVERSATION_MISMATCH", {"reason": "not_rebound", "expected": url, "actual": FRESH_URL})
-    bctx = LocatorContext(tree, back, locs, privacy.allowed_ids(back))
-    running = [t for t in _turns(bctx) if _find_in(t, bctx, "plan_cancel_countdown")]
-    if running:   # the newest countdown only: an older card's button is never the one running
-        buttons = _find_in(running[-1], bctx, "plan_cancel_countdown")
-        if not _try_act(tree, buttons[0], ("invoke",), "plan_cancel_countdown"):
-            return False
+    if not _countdowns_cancelled(tree, locs, cfg, back, url):
+        return False
     if opened:
         _close_sidebar(tree, locs, url)
     return True
+
+
+def _countdowns_cancelled(tree, locs: dict, cfg: StepConfig, back: Node, url: str) -> bool:
+    """Right after the re-entry (spec 20-8): watch the re-bound document (exact URL, _Poll) for cancel_verify_s,
+    whether or not a countdown was seen first. The newest countdown that shows up is cancelled at once (each card
+    once); True only when no `취소` (_cancel_visible) is left in any card at the end. Never invokes plan_start."""
+    poll = _Poll(tree, locs, cfg, back.id, url)
+    cancelled = set()
+    deadline = cfg.clock() + cfg.cancel_verify_s
+    while True:
+        ctx = poll.snap()
+        running = [t for t in _turns(ctx) if _cancel_visible(ctx, t.id)]
+        newest = running[-1] if running else None   # an older card's button is never the one running
+        if newest is not None and newest.id not in cancelled:
+            cancelled.add(newest.id)
+            _try_act(tree, _find_in(newest, ctx, "plan_cancel_countdown")[0], ("invoke",), "plan_cancel_countdown")
+        if cfg.clock() >= deadline:
+            final = poll.snap()
+            return not any(_cancel_visible(final, t.id) for t in _turns(final))
+        cfg.sleep(poll.interval())
+
+
+def _close_app_menu(tree, locs: dict) -> None:
+    """Best effort: close the app menu a failed recovery opened (BackendError and locator drift swallowed)."""
+    try:
+        menu = _try(_menu_ctx(tree, locs), "app_menu")
+        if menu:
+            _try_act(tree, menu[0], ("collapse", "invoke"), "app_menu")
+    except BackendError:
+        pass
 
 
 def _close_sidebar(tree, locs: dict, url: Optional[str] = None) -> None:
