@@ -157,9 +157,10 @@ Rules:
 - You must run ONLY the relay operator script using run_command:
     python "{dr_dir}/scripts/relay_step.py" --job "{workdir}"
   Do NOT run any other shell commands. Shell chaining and redirection metacharacters are strictly blocked.
-- Do NOT edit or overwrite caller control files:
-  relay/request.json, prompt.md, goal.md, feedback_*.md, job.json, relay/result.json, relay/started.json,
-  relay/foreground.jsonl.
+- Do NOT edit or overwrite caller control files: prompt.md, goal.md, feedback_*.md, job.json, and nothing at all
+  under relay/ (relay/request.json, relay/result.json, relay/started.json, relay/foreground.jsonl, relay/fg_*,
+  relay/driver_state.json, relay/report_<seq>.md, relay/conversation.json, relay/progress.jsonl): the relay
+  script writes there itself.
 - Do NOT craft custom prompts or alter research plans yourself.
 - When the relay step finishes, read relay/result.json (or relay/started.json in detached mode).
 - Report the structured outcome matching the required schema (status, step, code, url, plan_count, report_chars, sources_count, summary, notes).

@@ -523,7 +523,7 @@ class Hook(unittest.TestCase):
                 self.assertEqual(dec, "deny", target)
                 if ":" not in target.replace(str(self.root), ""):
                     self.assertEqual(rule, "protected", target)
-        for ok in ("notes.txt", "report.md", "sub/data.json", "pyramid.txt", "typing.md", "relay/notes.txt"):
+        for ok in ("notes.txt", "report.md", "sub/data.json", "pyramid.txt", "typing.md"):
             with self.subTest(ok=ok):
                 dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": ok, "CodeContent": "x"})
                 self.assertEqual(dec, "ask", ok)
@@ -653,8 +653,9 @@ class Hook(unittest.TestCase):
         # not every name starting with fg_ anywhere: only under relay/
         dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "fg_notes.txt", "CodeContent": "x"})
         self.assertEqual(dec, "ask")
-        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "relay/notes_fg_.txt", "CodeContent": "x"})
-        self.assertEqual(dec, "ask")
+        # X2-B-2: any other write under relay/ is denied too (no longer agy's call)
+        dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": "relay/notes_fg_.txt", "CodeContent": "x"})
+        self.assertEqual((dec, rule), ("deny", "protected"))
         # reads stay allowed
         dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": "relay/fg_stop_a"})
         self.assertEqual(dec, "ask")
@@ -1366,6 +1367,66 @@ class TeamworkAndArgon(unittest.TestCase):
         self.assertEqual(agy_task.normalize_model("gemini-4-argon-low"), "gemini-4-argon-low")
         self.assertEqual(agy_task.normalize_model(None), None)
         self.assertEqual(agy_task.normalize_model("claude-sonnet-5-5-high"), "claude-sonnet-5-5-high")
+
+
+class DeepResearchRelayDirConfinement(unittest.TestCase):
+    """X2-B-1 (guard), X2-B-2, X2-B-18: confine_hook.decide() in deep-research mode, called in-process."""
+
+    def setUp(self):
+        import confine_hook
+        self.hook = confine_hook
+        self.base = Path(tempfile.mkdtemp(prefix="cf_relay_"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.root = self.base / "job"
+        (self.root / "relay").mkdir(parents=True)
+        self.dr_dir = self.base / "dr_skill"
+        (self.dr_dir / "scripts").mkdir(parents=True)
+        (self.dr_dir / "scripts" / "relay_step.py").write_text("# stub\n", encoding="utf-8")
+
+    def decide(self, tool, target, **extra):
+        args = {"TargetFile": target, "CodeContent": "# forged\n"}
+        args.update(extra)
+        dec, _reason, _hits, rule = self.hook.decide({"toolCall": {"name": tool, "args": args}}, str(self.root),
+                                                     mode="deep-research", dr_dir=str(self.dr_dir))
+        return dec, rule
+
+    def test_b1_trailing_dot_or_space_variants_of_protected_files_stay_denied(self):
+        # Win32 strips trailing dots/spaces from the last component; relpath (GetFullPathNameW) normalises them first
+        for target in ("relay/result.json.", "relay/result.json .", "relay/started.json.", "relay/driver_state.json.",
+                       "relay/foreground.jsonl.", "feedback_2.md.", "job.json.", "job.json. . .", "JOB.JSON",
+                       ".AGENTS/hooks.json"):
+            with self.subTest(target=target):
+                self.assertEqual(self.decide("write_to_file", target), ("deny", "protected"), target)
+
+    def test_b2_every_write_under_relay_is_denied(self):
+        # agy never writes in relay/: a planted staged report or conversation pin would pass the provenance gate
+        for target in ("relay/report_1.md", "relay/report_2.md", "RELAY/Report_7.MD", "relay/conversation.json",
+                       "relay/progress.jsonl", "relay/notes.txt", "relay/sub/x.txt", "relay\\x.json",
+                       str(Path("relay") / "report_3.md")):
+            for absolute in (False, True):
+                t = str(self.root / target) if absolute else target
+                for tool in ("write_to_file", "replace_file_content", "multi_replace_file_content"):
+                    with self.subTest(target=t, tool=tool):
+                        self.assertEqual(self.decide(tool, t), ("deny", "protected"), (tool, t))
+        # outside relay/ an ordinary file stays agy's call; reads of relay/ stay allowed
+        self.assertEqual(self.decide("write_to_file", "notes.txt"), ("ask", ""))
+        self.assertEqual(self.decide("write_to_file", "relay_notes.txt"), ("ask", ""))
+        dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": "view_file", "args": {
+            "AbsolutePath": "relay/result.json"}}}, str(self.root), mode="deep-research", dr_dir=str(self.dr_dir))
+        self.assertEqual(dec, "ask")
+
+    def test_b2_default_mode_is_unchanged(self):
+        dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": "write_to_file", "args": {
+            "TargetFile": "relay/notes.txt", "CodeContent": "x"}}}, str(self.root))
+        self.assertEqual(dec, "ask")
+
+    def test_b18_deep_research_frame_names_every_protected_file(self):
+        frame = agy_task.DEEP_RESEARCH_FRAME
+        for name in ("relay/", "relay/request.json", "prompt.md", "goal.md", "feedback_*.md", "job.json",
+                     "relay/result.json", "relay/started.json", "relay/foreground.jsonl", "relay/driver_state.json",
+                     "relay/fg_*", "relay/report_<seq>.md", "relay/conversation.json", "relay/progress.jsonl"):
+            with self.subTest(name=name):
+                self.assertIn(name, frame)
 
 
 if __name__ == "__main__":

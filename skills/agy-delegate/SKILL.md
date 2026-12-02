@@ -138,8 +138,10 @@ Commands below are relative to this skill's directory (`scripts/agy_task.py`).
 - Under `--deep-research` confinement profile:
   - **Read tools**: permitted inside `<workdir>` and `AGY_CONFINE_DR_DIR`. Reading outside both is denied (`rule: "path"`).
   - **Write tools**: permitted only inside `<workdir>`. Writing to `AGY_CONFINE_DR_DIR` is strictly denied (`rule: "path"`).
-    Caller control files inside `<workdir>` (`relay/request.json`, `prompt.md`, `goal.md`, `feedback_*.md`, `job.json`,
-    `relay/result.json`, `relay/started.json`, `relay/foreground.jsonl`) are read-only to file tools (`rule: "protected"`).
+    Caller control files inside `<workdir>` (`prompt.md`, `goal.md`, `feedback_*.md`, `job.json`, and every path under
+    `relay/`: `relay/request.json`, `relay/result.json`, `relay/started.json`, `relay/foreground.jsonl`, `relay/fg_*`,
+    `relay/driver_state.json`, `relay/report_<seq>.md`, `relay/conversation.json`, `relay/progress.jsonl`) are
+    read-only to file tools (`rule: "protected"`).
   - **Shell tools**: `run_command` is permitted only for clean Python execution of the canonical
     `<dr_dir>/scripts/relay_step.py --job <workdir>` with token 0 a bare `python`/`python3`/`py` or `sys.executable` (a `relay_step.py` anywhere else is
     denied; executable/script files, Python artefacts and `python*`/`py*` names in the work dir are read-only).

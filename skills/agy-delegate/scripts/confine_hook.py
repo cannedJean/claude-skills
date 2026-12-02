@@ -15,10 +15,12 @@ the hook answers with {"decision": ...} on stdout:
 
 In deep-research mode (AGY_CONFINE_MODE="deep-research"):
   - READ_TOOLS are permitted inside <workdir> and AGY_CONFINE_DR_DIR.
-  - Write tools are permitted only inside <workdir>, and caller control files (relay/request.json,
-    prompt.md, goal.md, feedback_*.md, job.json, relay/result.json, relay/started.json, relay/foreground.jsonl,
-    relay/fg_* (any path whose relay/ child starts with fg_: R6 foreground tracer files), relay/driver_state.json)
-    and every *.py file are denied with rule "protected".
+  - Write tools are permitted only inside <workdir>, and caller control files (prompt.md, goal.md, feedback_*.md,
+    job.json, and EVERY path under relay/: relay/request.json, relay/result.json, relay/started.json,
+    relay/foreground.jsonl, relay/fg_* (R6 foreground tracer files), relay/driver_state.json, the staged reports
+    relay/report_<seq>.md, the conversation pin relay/conversation.json, relay/progress.jsonl; relay_step.py's own
+    writes come from its child processes, which this hook never sees) and every *.py file are denied with rule
+    "protected".
   - Also denied there with rule "protected": files with an executable/script extension (.bat .cmd .com .exe .ps1
     .psm1 .vbs .vbe .js .jse .wsf .wsh .lnk .pif .scr .msc .hta .cpl), Python artefacts (.py .pyw .pyc .pyo .pyz
     .pth), anything under __pycache__, and files named python/python3/py with any extension.
@@ -239,8 +241,10 @@ def is_protected_file(rel: str, mode: str = "default") -> bool:
             return True
         if re.match(r"^feedback_[^/]+\.md$", rel_lower):
             return True
-        # R6 foreground tracer files (relay/foreground.jsonl above, and every relay/fg_* path: stop files, logs)
-        if len(parts) >= 2 and parts[0].lower() == "relay" and parts[1].lower().startswith("fg_"):
+        # X2-B-2: relay/ belongs to the caller and relay_step's own processes (whose writes are not hooked): agy
+        # never writes there. This covers the R6 tracer files (relay/foreground.jsonl, relay/fg_*), the staged
+        # reports (relay/report_<seq>.md), the conversation pin (relay/conversation.json) and relay/progress.jsonl
+        if parts[0].lower() == "relay":
             return True
         # nothing agy writes in the work dir may be run or imported: executable/script extensions, Python artefacts,
         # __pycache__, and any file named like the interpreter (cmd.exe searches the current dir first)
