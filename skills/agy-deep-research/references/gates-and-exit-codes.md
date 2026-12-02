@@ -96,8 +96,8 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 
 | Code | Exit | Meaning | Next |
 |---|---|---|---|
-| `CONFIRM_MISSING` | 2 | `approve`: no enabled `연구 시작` on the job's conversation (countdown fired, research started, or another card); nothing clicked | `status`; collect later if a research runs, else a new job |
-| `PLAN_CHANGED` | 2 | `approve`: the plan-control turn count or url differs from the reviewed one; nothing clicked. The job is left in `error`, so `edit` and `approve` are refused (the relay's hint to read the plan again does not apply) | `status`; a new job |
+| `CONFIRM_MISSING` | 2 | `approve`: no enabled `연구 시작` on the job's conversation (countdown fired, research started, or another card); nothing clicked. Refused by the relay's gate before the driver ran (`driver_started: false`): the plan is back to awaiting approval. The driver's own guard (it reached the research wait without a click) leaves the job in `error` | `status`; collect later if a research runs; else read the plan again with `edit`, or a new job |
+| `PLAN_CHANGED` | 2 | `approve`: the plan-control turn count or url differs from the reviewed one; nothing clicked, the driver never ran (`driver_started: false`). The plan is back to awaiting approval | Read the current plan again with `edit`, or a new job. Never approve blind |
 | `COLLECT_WOULD_START` | 2 | `collect` found a pending plan, not a research | `approve` it (after review) or `edit`; `collect` never starts one |
 | `COLLECT_STARTED_RESEARCH` | 2 | A `collect` run clicked a start (a card rendered between probe and run) | Tell the user a research started unapproved; collect later |
 | `COLLECT_PROBE_FAILED` | 3 | The read-only probe before `collect` failed (`probe.error`) | Fix the environment the error names; collect again |
@@ -161,6 +161,8 @@ Every step that ends in `approve`, `collect` or `auto` still carries the researc
 ### Recovery after `CONVERSATION_MISMATCH` or `REPORT_PROVENANCE_MISSING`
 
 1. Nothing was saved to the job or to `--out`; an earlier accepted report is untouched. The refused result, staged report and progress are kept as `relay/rejected_<seq>.*` and listed in `job.json` `rejections`.
+
+A `collect` that starts a new relay step while the job's current step left an error result (for example an `approve --no-wait` whose worker failed) first copies that result's `seq`, `step`, `status`, `code`, `message`, `exit_code` and `confirm_clicked` to `job.json` `previous_result`.
 2. `REPORT_PROVENANCE_MISSING`: the agy-side driver copy is older than this skill: `setup` (then `preflight` shows `in_sync`), then `collect`.
 3. `CONVERSATION_MISMATCH` while no other job ran (the url changed, a transient read): repeat the refused step once (`approve` refused before its click leaves the plan awaiting approval; `edit` with `prompt_sent: false` leaves the reviewed plan unchanged).
 4. `CONVERSATION_MISMATCH` because another job's `plan` or `app close` replaced the conversation: this job cannot be continued by the skill. Tell the user; the conversation stays in the account's Gemini history (the `url`). A new job starts over.

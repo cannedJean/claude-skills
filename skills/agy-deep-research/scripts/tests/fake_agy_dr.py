@@ -337,14 +337,16 @@ def main(argv=None) -> int:
 
     elif step in ("approve", "auto"):
         if step == "approve" and scenario == "plan_changed":
-            dr_payload = error_result(req, "PLAN_CHANGED", "the conversation does not match what the caller reviewed")
+            dr_payload = error_result(req, "PLAN_CHANGED", "the conversation does not match what the caller reviewed",
+                                      driver_started=False)
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "approve_page_moved":
             dr_payload = error_result(req, "CONVERSATION_MISMATCH",
                                       "the page does not show this job's conversation (it is on foreign_conv_999)")
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "confirm_missing":
-            dr_payload = error_result(req, "CONFIRM_MISSING", "no active '연구 시작' button on the conversation")
+            dr_payload = error_result(req, "CONFIRM_MISSING", "no active '연구 시작' button on the conversation",
+                                      driver_started=False)
             write_json_atomic(result_file, dr_payload)
         else:
             proc = subprocess.Popen(

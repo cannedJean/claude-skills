@@ -330,14 +330,21 @@ def set_aside_rejected(job_dir: Path, res: dict) -> list[str]:
 
 
 APPROVE_NOTHING_CLICKED_CODES = ("CONVERSATION_MISMATCH", "PLAN_CARD_STALE")
+# the relay's approve gates that refuse before the driver runs; they count only with that positive evidence
+# (result driver_started false): the driver's own CONFIRM_MISSING guard fires after the driver reached its wait
+APPROVE_RELAY_GATE_CODES = ("PLAN_CHANGED", "CONFIRM_MISSING")
 
 
 def approve_clicked_nothing(res: dict) -> bool:
-    """An approve refused before anything was clicked (conversation identity, or the driver's PLAN_CARD_STALE: the
-    card on screen is not the reviewed, startable one, e.g. the edit fallback's canned turn follows it) leaves the
-    plan awaiting approval / a new read (edit), never "collect later"."""
-    return (res.get("step") == "approve" and res.get("code") in APPROVE_NOTHING_CLICKED_CODES
-            and not res.get("confirm_clicked"))
+    """An approve refused before anything was clicked (conversation identity, the driver's PLAN_CARD_STALE: the card
+    on screen is not the reviewed, startable one, e.g. the edit fallback's canned turn follows it, or the relay's
+    PLAN_CHANGED / CONFIRM_MISSING gate before the driver ran) leaves the plan awaiting approval / a new read (edit),
+    never "collect later"."""
+    if res.get("step") != "approve" or res.get("confirm_clicked"):
+        return False
+    code = res.get("code")
+    return code in APPROVE_NOTHING_CLICKED_CODES or (
+        code in APPROVE_RELAY_GATE_CODES and res.get("driver_started") is False)
 
 
 def status_after_failure(job: dict, res: dict, code: str) -> str:
@@ -3451,6 +3458,10 @@ def cmd_collect(a) -> int:
     # the saved tracer of this seq (e.g. an `approve --no-wait` whose worker died) is stopped and enforced before a
     # new collect relay and tracer overwrite job["fg_tracer"]: its violation fails the job as at the end of its step
     _settle_previous_fg_tracer(job_dir, job, a)
+    if res_now and res_now.get("status") == "error" and res_now.get("seq") == job.get("seq"):
+        # e.g. `approve --no-wait` whose worker failed: its code would be lost with the result.json removed below
+        job["previous_result"] = {k: res_now.get(k) for k in ("seq", "step", "status", "code", "message", "exit_code",
+                                                              "confirm_clicked")}
     seq = int(job.get("seq") or 0) + 1
     job["seq"] = seq
     job["out_path"] = str(out_path)

@@ -46,9 +46,12 @@ completed only when the same driver run printed its `[REPORT_PROVENANCE]` line (
 extracted from) and that conversation is resume_url's (auto: the new chat the driver pinned). No provenance ->
 REPORT_PROVENANCE_MISSING; a report file left over from an earlier run is never accepted on its own.
 
-result.json: status (plan_ready | plan_revised | completed | started | error), code, message, hint, rc, event, url,
-conversation_id, report_title, plan, plan_count, edit_button_clicked, confirm_clicked, app_status, navigated,
-report_file, report_chars, sources_count, elapsed_s, stdout_log, stderr_log, pid. approve / collect / auto also carry
+result.json: status (plan_ready | plan_revised | completed | started | probed | error), code, message, hint, rc, event, url,
+conversation_id, conversation_url, report_title, plan, plan_count, plan_chars, prompt_sent, edit_button_clicked,
+confirm_clicked, app_status, navigated, retried, probe, details, stderr_tail, report_file, report_chars, sources_count,
+elapsed_s, stdout_log, stderr_log, pid, exit_code, step, seq, relay_version, finished_at; driver_started false on an
+approve gate refusal (CONVERSATION_MISMATCH, CONFIRM_MISSING, PLAN_CHANGED: the driver never ran, nothing was clicked);
+report_conversation_id, report_url, rejected_report on a refused report; previous on STEP_ALREADY_ACTED. approve / collect / auto also carry
 the research meta the driver printed on its last `[RESEARCH_META] {...}` line before the report block (success and
 error alike, whitelisted keys only, scrubbed): host_mode, switches, longest_no_change_s, recoveries,
 research_completion_verified, report_warnings. (R6 foreground tracing is
@@ -883,12 +886,14 @@ def do_step(job, req, relay_dir, result_path):
                 if why:   # the start button on screen belongs to another conversation: never click it
                     res = base_result(req)
                     res.update({"status": "error", "code": "CONVERSATION_MISMATCH", "exit_code": 2, "probe": probe_info,
+                                "driver_started": False,
                                 "message": why, "hint": "nothing was clicked; the plan still awaits approval. approve " + NOT_SHOWN})
                     write_result(result_path, res)
                     return res, 2
                 if not probe_info.get("active_confirm"):
                     res = base_result(req)
                     res.update({"status": "error", "code": "CONFIRM_MISSING", "exit_code": 2, "probe": probe_info,
+                                "driver_started": False,
                                 "message": "no active '연구 시작' button on the conversation: nothing to approve (countdown fired, research already started, or wrong card)",
                                 "hint": "the caller runs status, then collect if a research is running there, otherwise a new plan"})
                     write_result(result_path, res)
@@ -897,6 +902,7 @@ def do_step(job, req, relay_dir, result_path):
                 if (exp_url and probe_info.get("url", "").rstrip("/") != exp_url.rstrip("/")) or (exp_cards and probe_info.get("plan_cards") != exp_cards):
                     res = base_result(req)
                     res.update({"status": "error", "code": "PLAN_CHANGED", "exit_code": 2, "probe": probe_info,
+                                "driver_started": False,
                                 "message": f"the conversation does not match what the caller reviewed (url {probe_info.get('url')}, plan cards {probe_info.get('plan_cards')}, expected {exp_cards})",
                                 "hint": "someone changed the plan in the app or the tab moved; the caller must read the current plan again (edit) or start a new job"})
                     write_result(result_path, res)

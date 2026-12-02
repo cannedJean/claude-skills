@@ -75,7 +75,8 @@ Root: `%LOCALAPPDATA%\agy-deep-research\jobs\<job_id>` (Windows), `$XDG_CACHE_HO
 ```
 <job_dir>/
   job.json               state: status, seq, url, plan_count, latest_plan, models, goal_sha256, fg_tracer record,
-                         foreground_invariant(_violated), research_meta, rejections, host "uia"
+                         foreground_invariant(_violated), research_meta, rejections, plan_status_before_approve,
+                         previous_result (a late collect's earlier error result), host "uia"
   prompt.md, goal.md     the research prompt and the fixed acceptance criteria
   plan_v1.md, plan_v2.md, feedback_2.md, approval.md
   report.md              the accepted report (also copied to --out)
