@@ -116,7 +116,7 @@
   - `parse_user_data_dir(cmdline: str) -> str | None` (handles `--user-data-dir=X`, quoted forms).
   - `is_gemini_image(image: str) -> bool` — case-insensitive `\Google\Gemini\app-<ver>\Gemini.exe` under any root.
   - `is_our_instance(p: ProcInfo, profile_dir: str, started_after: float | None = None) -> bool` — gemini image and canonical (normcase, normpath) user-data-dir equal; with `started_after`, `p.created >= started_after`.
-  - `@dataclass LaunchCheck(window_on_our_desktop: bool, cmdline_has_profile: bool, local_state_updated: bool, exited: bool, elapsed_s: float)`.
+  - `@dataclass LaunchCheck(window_on_our_desktop: bool, cmdline_has_profile: bool, profile_written: bool, exited: bool, elapsed_s: float)`.
   - `classify_launch(c: LaunchCheck) -> Literal["ok", "blocked", "pending", "timeout"]` — ok = window and cmdline and local_state; blocked = exited, or window present while not cmdline_has_profile; pending while `elapsed_s < 60`; else timeout.
   - `@dataclass Decision(mode: Literal["D2", "D1"] | None, code: str | None, reason: str | None)`.
   - `decide_mode(job_mode: str | None, d2: Literal["ok","blocked","timeout"], user_gemini_running: bool) -> Decision` — job_mode pinned: same mode required, `D2` with d2 != ok → `Decision(None, "HOST_MODE_UNAVAILABLE", ...)`; no job_mode: ok → D2; blocked → D1 if not user_gemini_running (reason `profile_switch_ignored`) else `GEMINI_IN_USE`; timeout → `HOST_START_TIMEOUT` (no fallback).

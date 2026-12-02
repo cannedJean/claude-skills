@@ -243,7 +243,7 @@ class ReviewFixTests(unittest.TestCase):
     def test_classify_after_the_start_timeout(self):
         LC = gh.LaunchCheck
         self.assertEqual(gh.classify_launch(LC(window_on_our_desktop=True, cmdline_has_profile=True,
-                                               local_state_updated=True, exited=False, elapsed_s=90.0)), "ok")
+                                               profile_written=True, exited=False, elapsed_s=90.0)), "ok")
         self.assertEqual(gh.classify_launch(LC(True, False, True, False, 90.0)), "blocked")
         self.assertEqual(gh.classify_launch(LC(True, True, True, True, 90.0)), "blocked")
         self.assertEqual(gh.classify_launch(LC(True, True, False, False, 60.0)), "timeout")

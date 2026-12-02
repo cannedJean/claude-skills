@@ -199,7 +199,7 @@ class LaunchCheck:
     which normally exits after handing off."""
     window_on_our_desktop: bool
     cmdline_has_profile: bool
-    local_state_updated: bool
+    profile_written: bool   # the dedicated profile shows write activity after the launch
     exited: bool
     elapsed_s: float
 
@@ -210,7 +210,7 @@ def classify_launch(c: LaunchCheck) -> Literal["ok", "blocked", "pending", "time
         return "blocked"
     if c.window_on_our_desktop and not c.cmdline_has_profile:
         return "blocked"
-    if c.window_on_our_desktop and c.cmdline_has_profile and c.local_state_updated:
+    if c.window_on_our_desktop and c.cmdline_has_profile and c.profile_written:
         return "ok"
     if c.elapsed_s < START_TIMEOUT_S:
         return "pending"
@@ -262,7 +262,20 @@ SANDBOX_VAR = "AGY_DR_TEST_SANDBOX"
 WINDOW_STATION = "WinSta0"
 MAIN_WINDOW_CLASS = "Chrome_WidgetWin_1"
 LAUNCH_SLACK_S = 2.0  # a browser process created up to this long before the launch call still counts as ours
-SIGNAL_FILE = "Local State"
+PROFILE_SIGNALS = ("Local State", "Preferences", "Session Storage")  # entries whose mtime shows profile activity
+
+
+def newest_profile_mtime(profile: str) -> Optional[float]:
+    """Newest mtime among PROFILE_SIGNALS (file or directory) directly in `profile`; None when none exists.
+    An existing Electron profile does not rewrite `Local State` at startup (measured 2026-12-02), so the
+    launch check accepts any of these as write activity."""
+    times = []
+    for name in PROFILE_SIGNALS:
+        try:
+            times.append(os.stat(os.path.join(profile, name)).st_mtime)
+        except OSError:
+            pass
+    return max(times) if times else None
 
 
 class HostRefused(RuntimeError):
@@ -321,7 +334,7 @@ class HostOS(Protocol):
 
     def post_close(self, desktop: str, hwnds: Sequence[int]) -> int: ...  # WM_CLOSE from a thread on `desktop`
 
-    def local_state_mtime(self, profile: str) -> Optional[float]: ...
+    def profile_activity_mtime(self, profile: str) -> Optional[float]: ...
 
 
 def _tool_dir(environ: Optional[Mapping[str, str]]) -> str:
@@ -700,7 +713,7 @@ class Host:
         """("ok", our browser) | ("blocked", default-profile browser on our desktop or None) | ("timeout", None)."""
         cfg = self.cfg
         cmd = build_launch_command(cfg.stub, cfg.profile_dir, list(cfg.flags))
-        before = self.os.local_state_mtime(cfg.profile_dir)
+        before = self.os.profile_activity_mtime(cfg.profile_dir)
         t0 = self._launch(cmd, "D2")
         try:
             return self._poll_d2(cfg, before, t0)
@@ -717,11 +730,11 @@ class Host:
             seen |= ours
             roots = self._desktop_roots(cfg.desktop, byid, main_only=True)
             mine = [r for r in roots if self._ours_d2(r)]
-            mtime = self.os.local_state_mtime(cfg.profile_dir)
+            mtime = self.os.profile_activity_mtime(cfg.profile_dir)
             check = LaunchCheck(
                 window_on_our_desktop=bool(roots),
                 cmdline_has_profile=bool(mine),
-                local_state_updated=mtime is not None and (before is None or mtime > before),
+                profile_written=mtime is not None and (before is None or mtime > before),
                 exited=bool(seen) and not ours,  # our app process (never the stub) was seen and is gone
                 elapsed_s=cfg.clock() - t0)
             state = classify_launch(check)
@@ -1204,9 +1217,6 @@ class Win32HostOS:
             raise result["error"]
         return result["posted"]
 
-    def local_state_mtime(self, profile: str) -> Optional[float]:
+    def profile_activity_mtime(self, profile: str) -> Optional[float]:
         refuse_in_sandbox()
-        try:
-            return os.stat(os.path.join(profile, SIGNAL_FILE)).st_mtime
-        except OSError:
-            return None
+        return newest_profile_mtime(profile)

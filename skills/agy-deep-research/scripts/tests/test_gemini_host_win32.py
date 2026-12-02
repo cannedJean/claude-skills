@@ -4,6 +4,7 @@ import sandbox  # noqa: F401  (must stay the first import: blocks real-app acces
 # called to prove it refuses everything inside the test sandbox.
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ class FakeOS:
         self.desktops = {"Default"}
         self.windows = {}  # desktop -> [WindowInfo]
         self.procs = {}  # pid -> ProcInfo
-        self.local_state = {}
+        self.profile_activity = {}
         self.calls = []
         self.events = []
         self.on_launch = None
@@ -113,9 +114,9 @@ class FakeOS:
             self.on_post_close()
         return len(hwnds)
 
-    def local_state_mtime(self, profile):
-        self.calls.append(("local_state_mtime", profile))
-        return self.local_state.get(profile)
+    def profile_activity_mtime(self, profile):
+        self.calls.append(("profile_activity_mtime", profile))
+        return self.profile_activity.get(profile)
 
     # --- queries --------------------------------------------------------------------------------------------------
     def launches(self):
@@ -132,7 +133,7 @@ def start_d2_instance(fake, browser=7000, window_at=2.0, state_at=3.0, desktop=O
         fake.add_proc(browser + 1, browser, '"%s" %s renderer' % (APP, UDD))
     fake.at(1.0, spawn)
     fake.at(window_at, lambda: fake.add_window(desktop, browser))
-    fake.at(state_at, lambda: fake.local_state.__setitem__(PROFILE, fake.now))
+    fake.at(state_at, lambda: fake.profile_activity.__setitem__(PROFILE, fake.now))
 
 
 def make_host(fake, lock_path=None, state_path=None, env=None):
@@ -211,6 +212,26 @@ class EnsureTests(unittest.TestCase):
         self.assertEqual(s.mode, "D2")
         self.assertGreater(fake.now - T0, 15.0)
         self.assertEqual(len(fake.launches()), 1)
+
+    def test_d2_existing_profile_with_old_local_state_and_new_activity_is_ok(self):
+        # live 2026-12-02: an existing profile keeps its old Local State; the launch only writes Preferences
+        fake = FakeOS()
+        fake.profile_activity[PROFILE] = T0 - 500.0
+        fake.on_launch = lambda cmd, desk: start_d2_instance(fake)
+        s = make_host(fake).ensure(None)
+        self.assertEqual(s.mode, "D2")
+
+    def test_d2_existing_profile_without_any_write_is_timeout(self):
+        fake = FakeOS()
+        fake.profile_activity[PROFILE] = T0 - 500.0
+
+        def launch(cmd, desk):  # app and window appear, but the profile is never written
+            fake.at(1.0, lambda: fake.add_proc(7000, 4242, '"%s" %s' % (APP, UDD)))
+            fake.at(2.0, lambda: fake.add_window(OURS, 7000))
+        fake.on_launch = launch
+        with self.assertRaises(gh.HostError) as cm:
+            make_host(fake).ensure(None)
+        self.assertEqual(cm.exception.code, "HOST_START_TIMEOUT")
 
     def test_d2_timeout(self):
         fake = FakeOS()
@@ -705,13 +726,45 @@ class LockTests(unittest.TestCase):
         self.assertEqual(cfg.lock_path, os.path.join(os.environ["LOCALAPPDATA"], "agy-deep-research", "host.lock"))
 
 
+class ProfileActivityTests(unittest.TestCase):
+    def _profile(self):
+        d = tempfile.mkdtemp(prefix="agy-dr-prof-")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def _touch(self, path, mtime, directory=False):
+        if directory:
+            os.makedirs(path, exist_ok=True)
+        else:
+            with open(path, "w") as f:
+                f.write("x")
+        os.utime(path, (mtime, mtime))
+
+    def test_missing_or_empty_profile_is_none(self):
+        self.assertIsNone(gh.newest_profile_mtime(os.path.join(self._profile(), "nope")))
+        self.assertIsNone(gh.newest_profile_mtime(self._profile()))
+
+    def test_preferences_newer_than_old_local_state_wins(self):
+        d = self._profile()
+        self._touch(os.path.join(d, "Local State"), 1000.0)
+        self._touch(os.path.join(d, "Preferences"), 2000.0)
+        self.assertEqual(gh.newest_profile_mtime(d), 2000.0)
+
+    def test_session_storage_directory_counts_and_other_files_do_not(self):
+        d = self._profile()
+        self._touch(os.path.join(d, "Local State"), 1000.0)
+        self._touch(os.path.join(d, "Session Storage"), 3000.0, directory=True)
+        self._touch(os.path.join(d, "Cookies"), 9000.0)
+        self.assertEqual(gh.newest_profile_mtime(d), 3000.0)
+
+
 class Win32SandboxTests(unittest.TestCase):
     def test_every_call_refused_in_sandbox(self):
         self.assertEqual(os.environ.get("AGY_DR_TEST_SANDBOX"), "1")
         w = gh.Win32HostOS()
         calls = [lambda: w.open_desktop(OURS), lambda: w.create_desktop(OURS), w.enum_desktops,
                  lambda: w.desktop_windows(OURS), w.processes, lambda: w.launch("x", "WinSta0\\" + OURS, {}),
-                 lambda: w.terminate(1), lambda: w.post_close(OURS, [1]), w.release_desktops, lambda: w.local_state_mtime(PROFILE)]
+                 lambda: w.terminate(1), lambda: w.post_close(OURS, [1]), w.release_desktops, lambda: w.profile_activity_mtime(PROFILE)]
         for call in calls:
             with self.assertRaises(gh.HostRefused) as cm:
                 call()

@@ -29,7 +29,7 @@ Read this to explain where and how Gemini runs, what `host_mode` / `research_com
 | `--disable-renderer-backgrounding` | D2 |
 | `--disable-features=CalculateNativeWinOcclusion` | D2 |
 
-D1 passes none. `gemini_host.build_launch_command` refuses any other switch, and `run_verification.py` fails if another switch literal appears in `gemini_host.py`. Research results report the switch **names** found on the running browser's command line in `switches` (never the profile path). The launch environment drops every `NODE_*` / `ELECTRON_*` variable.
+D1 passes none. `gemini_host.build_launch_command` refuses any other switch, and `run_verification.py` fails if another switch literal appears in `gemini_host.py`. Research results report the switch **names** found on the running browser's command line in `switches` (never the profile path). The launch environment drops every `NODE_*` / `ELECTRON_*` variable. The D2 launch check also needs write activity in the profile after the launch: the newest mtime of `Local State`, `Preferences` or `Session Storage` (an existing profile does not rewrite `Local State` at startup; measured 2026-12-02).
 
 ## R6: the user's desktop is never touched
 
