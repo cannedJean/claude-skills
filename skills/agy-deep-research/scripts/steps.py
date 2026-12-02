@@ -487,17 +487,34 @@ def _new_chat_miss(ctx: LocatorContext) -> None:
         "override_snippet": {"version": 1, "locators": {"new_chat": {"names": list(ent["names"])}}}}))
 
 
+def _wait_conversation_docs(tree, locs: dict, cfg: StepConfig) -> List[Node]:
+    """The one conversation document, waiting up to cfg.bind_timeout_s for it to appear (measured 2026-12-02: right
+    after a launch the window has none for a few seconds while the page loads). Each read checks the surfaces
+    (UNEXPECTED_SURFACE at once); more than one conversation document fails at once; 0 after the wait fails as found 0."""
+    state = {"found": 0}
+
+    def read():
+        all_docs = tree.documents()
+        _check_surfaces(all_docs, locs)
+        docs = _conversation_docs(all_docs)
+        state["found"] = len(docs)
+        if len(docs) > 1:
+            raise StepError("CONVERSATION_MISMATCH", {"reason": "conversation_documents", "found": len(docs)})
+        return docs or None
+
+    docs = _wait_for(cfg, cfg.bind_timeout_s, read)
+    if not docs:
+        raise StepError("CONVERSATION_MISMATCH", {"reason": "conversation_documents", "found": state["found"]})
+    return docs
+
+
 def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     """Make the conversation document a fresh chat (`/app`) and return it.
 
     WARNING: the returned Node includes the sidebar (account, chat titles);
     callers must never serialize or log it (use privacy.allowed_ids + scrub).
     """
-    all_docs = tree.documents()
-    _check_surfaces(all_docs, locs)
-    docs = _conversation_docs(all_docs)
-    if len(docs) != 1:
-        raise StepError("CONVERSATION_MISMATCH", {"reason": "conversation_documents", "found": len(docs)})
+    docs = _wait_conversation_docs(tree, locs, cfg)
     poll = _Poll(tree, locs, cfg, docs[0].id)
     ctx = poll.snap()
     if ctx.doc.value == FRESH_URL:

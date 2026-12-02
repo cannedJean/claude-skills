@@ -366,10 +366,12 @@ Claude Code
 - 실제 시스템에서 생성 시각으로 확인한 tracer 종료(kill).
 - 진행 중인 연구의 카드에 `plan_cancel_countdown`과 일치하는 `취소`가 보이는지.
 - 라이브 보고서 트리의 턴 AutomationId.
+- 측정(2026-12-02): 인스턴스를 띄운 직후에는 대화 문서가 몇 초 동안 0개이고 곧 1개가 된다. 바인딩은 기다린다(`ensure_fresh_chat`과 `doctor`가 정확히 1개가 될 때까지 `bind_timeout_s`까지 폴링, 2개 이상은 즉시 `CONVERSATION_MISMATCH`, 표면 오류는 즉시).
 
 ### 24.2 구현과 다른 점 (문서 재작성 때 보고, 미해결)
 - ~~§8: 릴레이는 드라이버를 venv 인터프리터가 아니라 자기 인터프리터로 실행한다.~~ **해결(2026-12-02 post-docs)**: 모든 job 단계(plan, edit, approve, collect의 relay 단계, auto)가 `request.json`의 `python`에 venv 인터프리터(`venv_python(venv_dir())`)를 넣고, venv가 없으면 릴레이·tracer 시작 전에 `UIA_UNAVAILABLE`(setup 명령)로 거절한다. 릴레이는 `python`을 검증(절대 경로, 존재, job 디렉터리 밖, python 실행 파일)하고 드라이버와 probe를 `<python> -I -X utf8`로 실행한다. 검증 실패는 `DRIVER_PYTHON_INVALID`(종료 3, 조용한 대체 없음). 필드가 없는 옛 요청만 릴레이 자신의 인터프리터를 쓴다(역시 격리).
 - **연구 대기 기본값(2026-12-02 post-docs)**: approve·collect·auto의 기본 `--timeout`은 4200초(70분, Argon도 같음). 측정된 연구(약 19분)의 2배 이상이고 `stall_s`(3600초)보다 커서 정지 복구 1회가 일어날 수 있다. 릴레이 마감(timeout+180, auto는 timeout+420)에 agy 자체 턴 약 10분을 더해도 `agy_task.py`의 가장 짧은 deep-research print timeout(effort low 90분; medium 135, high 180)을 넘지 않는 가장 큰 반올림 값이다. `stall_s`는 3600초 그대로이며 timeout이 그보다 클 때만 복구가 일어난다.
+- **바인딩 대기(2026-12-02, 해결)**: 실행 직후 대화 문서 0개를 한 번 읽고 `CONVERSATION_MISMATCH {found: 0}`로 끝내던 것을, 정확히 1개가 될 때까지 `bind_timeout_s`(60초) 동안 기다리게 했다. `doctor`는 자기가 띄운 인스턴스에서 같은 시간, 재사용·`--no-start`에서는 5초 기다린다.
 - §7: `collect`가 job 종료 때 인스턴스를 닫는 동작과 `--keep-app`은 없다. 인스턴스는 `app close`로만 닫힌다(`doctor`는 자기가 띄운 것만 닫는다).
 - §7: job 단계의 `ensure`는 로그인 여부를 확인하지 않는다(`NOT_SIGNED_IN`은 `signin`만 낸다). 로그아웃 상태는 로케이터 실패 등으로 나타난다.
 - §15·§20.11: `--show`를 받는 명령이 없다. `signin`은 항상 보이게 띄우고 `doctor`는 항상 숨은 데스크톱이다. 드라이버는 `--show`를 무시한다.

@@ -1617,6 +1617,7 @@ def _close_json(inst, res) -> dict:
 
 
 # --- doctor -----------------------------------------------------------------------------------------------------
+DOCTOR_REUSED_WAIT_S = 5.0   # binding wait on an instance doctor did not start (--no-start or reused): short
 def _conversation_docs(tree) -> list:
     return [d for d in tree.documents()
             if d.value == steps.FRESH_URL or steps.CONVERSATION_RE.match(d.value or "")]
@@ -1675,9 +1676,11 @@ def allowed_snapshot(doc, allowed: set) -> dict:
     return {"allowed": nodes, "outside": privacy.outside_summary(doc, allowed)}
 
 
-def doctor_report(tree, locs: dict) -> tuple[dict, dict | None]:
-    """(report, snapshot or None). Read-only: snapshots and locator resolution, no act / set_value."""
-    convs = _conversation_docs(tree)
+def doctor_report(tree, locs: dict, wait_s: float = 0, cfg=None) -> tuple[dict, dict | None]:
+    """(report, snapshot or None). Read-only: snapshots and locator resolution, no act / set_value.
+    `wait_s`: how long the binding read waits for the conversation document to appear (it shows seconds after a
+    launch, measured 2026-12-02); more than one document ends the wait at once."""
+    convs = steps._wait_for(cfg or steps.StepConfig(), wait_s, lambda: _conversation_docs(tree) or None) or []
     binding = {"conversation_documents": len(convs), "bindable": len(convs) == 1,
                "kind": (("fresh" if convs[0].value == steps.FRESH_URL else "conversation") if len(convs) == 1
                         else None)}
@@ -1822,7 +1825,9 @@ def _doctor_run(a, parts: CliParts, locs: dict, host, out: dict, add_pids: Optio
                 if len(mine) != 1:
                     raise gemini_host.HostError("HOST_DESKTOP_LOST", "our Gemini instance is gone")
                 report, snap = _with_tree(parts, session.desktop, mine[0].pids,
-                                          lambda tree: doctor_report(tree, locs))
+                                          lambda tree: doctor_report(
+                                              tree, locs, wait_s=(steps.StepConfig().bind_timeout_s if started
+                                                                  else DOCTOR_REUSED_WAIT_S)))
                 out.update(report)
         finally:
             if started:  # doctor never leaves behind an instance it started itself; a reused one stays
