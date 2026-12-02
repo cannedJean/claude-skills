@@ -368,6 +368,7 @@ Claude Code
 - 라이브 보고서 트리의 턴 AutomationId.
 - 측정(2026-12-02, 앱 1.21.1, 새 채팅): 작성기 버튼 `업로드 및 도구`와 `모드 선택 도구 열기, 현재 … 모드 사용 중`(`화면 공유`도 같음)의 UIA 패턴은 `collapse`·`default_action`·`expand`이고 `invoke`가 없다(`음성기록`·`채팅`·`태스크`는 `default_action`·`toggle`, `임시 채팅 사용 설정`은 `default_action`·`invoke`). 그래서 `locators.json`의 `tools`·`mode_button`은 `patterns: ["expand"]`를 요구한다. `more_tools`는 라이브 패턴이 아직 측정되지 않아 패턴을 요구하지 않는다(단계는 expand, invoke 순으로 시도). 팝업 항목의 패턴은 미측정.
 - 측정(2026-12-02): 인스턴스를 띄운 직후에는 대화 문서가 몇 초 동안 0개이고 곧 1개가 된다. 바인딩은 기다린다(`ensure_fresh_chat`과 `doctor`가 정확히 1개가 될 때까지 `bind_timeout_s`까지 폴링, 2개 이상은 즉시 `CONVERSATION_MISMATCH`, 표면 오류는 즉시).
+- 측정(2026-12-02): 새로 띄운 인스턴스에서는 새 채팅 문서가 이미 있어도 작성기가 아직 그려지지 않아 `mode_button` 조회가 후보 없이 `UI_LOCATOR_MISS`로 끝난다(띄운 지 2.4초). `ensure_fresh_chat`은 `prompt_input`·`tools`·`mode_button`이 모두 잡힐 때까지 `bind_timeout_s`까지 기다린 뒤 돌려주고, 끝내 안 잡히면 처음 못 잡은 키의 `UI_LOCATOR_MISS`를 낸다.
 
 ### 24.2 구현과 다른 점 (문서 재작성 때 보고, 미해결)
 - ~~§8: 릴레이는 드라이버를 venv 인터프리터가 아니라 자기 인터프리터로 실행한다.~~ **해결(2026-12-02 post-docs)**: 모든 job 단계(plan, edit, approve, collect의 relay 단계, auto)가 `request.json`의 `python`에 venv 인터프리터(`venv_python(venv_dir())`)를 넣고, venv가 없으면 릴레이·tracer 시작 전에 `UIA_UNAVAILABLE`(setup 명령)로 거절한다. 릴레이는 `python`을 검증(절대 경로, 존재, job 디렉터리 밖, python 실행 파일)하고 드라이버와 probe를 `<python> -I -X utf8`로 실행한다. 검증 실패는 `DRIVER_PYTHON_INVALID`(종료 3, 조용한 대체 없음). 필드가 없는 옛 요청만 릴레이 자신의 인터프리터를 쓴다(역시 격리).

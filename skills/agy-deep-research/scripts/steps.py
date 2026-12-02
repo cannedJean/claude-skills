@@ -508,6 +508,27 @@ def _wait_conversation_docs(tree, locs: dict, cfg: StepConfig) -> List[Node]:
     return docs
 
 
+_COMPOSER_KEYS = ("prompt_input", "tools", "mode_button")
+
+
+def _composer_ready(ctx: LocatorContext) -> bool:
+    return all(_try(ctx, k) for k in _COMPOSER_KEYS)
+
+
+def _composer_miss(ctx: LocatorContext) -> None:
+    """Raise the normal LocatorMiss (with hints) of the first composer key that still misses."""
+    for k in _COMPOSER_KEYS:
+        resolve(k, ctx)
+
+
+def _wait_composer(poll: _Poll, cfg: StepConfig, ctx: LocatorContext) -> LocatorContext:
+    """Measured 2026-12-02: on a freshly launched instance the fresh-chat document exists before the composer has
+    rendered. Wait (up to cfg.bind_timeout_s) until prompt_input, tools and mode_button all resolve."""
+    if _composer_ready(ctx):
+        return ctx
+    return poll.until(cfg.bind_timeout_s, lambda c: c if _composer_ready(c) else None, "composer", _composer_miss)
+
+
 def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     """Make the conversation document a fresh chat (`/app`) and return it.
 
@@ -518,7 +539,7 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     poll = _Poll(tree, locs, cfg, docs[0].id)
     ctx = poll.snap()
     if ctx.doc.value == FRESH_URL:
-        return ctx.doc
+        return _wait_composer(poll, cfg, ctx).doc
     opened = False
     links = _new_chat_links(ctx)   # sidebar links only (X2-A-9)
     if not links:
@@ -538,7 +559,7 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
         ctx = poll.snap()
         if ctx.doc.value != FRESH_URL:
             raise StepError("CONVERSATION_MISMATCH", {"reason": "url_changed", "expected": FRESH_URL})
-    return ctx.doc
+    return _wait_composer(poll, cfg, ctx).doc
 
 
 # -- model and thinking level ------------------------------------------------
