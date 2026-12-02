@@ -306,15 +306,28 @@ def _scope_roots(scope: str, ctx: LocatorContext, key: Optional[str] = None) -> 
     raise LocatorConfigError("unknown scope %r" % scope)
 
 
-def _host_ok(node: Node, host: str) -> bool:
-    href = (node.aria or {}).get("href") or node.value or ""
-    if not isinstance(href, str):
+def href_on_host(href, host: str) -> bool:
+    """Is `href` an https URL on exactly `host`?"""
+    if not isinstance(href, str) or not href:
         return False
     try:
         parts = urlparse(href)
         return parts.scheme == "https" and parts.hostname == host
     except ValueError:
         return False
+
+
+def _host_ok(node: Node, host: str) -> bool:
+    return href_on_host((node.aria or {}).get("href") or node.value or "", host)
+
+
+def plan_card_root(ctx: LocatorContext, key: str = "plan_edit") -> Optional[Node]:
+    """The turn a plan action (`plan_edit` / `plan_cancel_countdown`) may act on: the newest turn holding any plan
+    control, and only when its plan_start is present and enabled; None otherwise (never an older card)."""
+    if key not in PLAN_ENABLED_ANCHORED:
+        raise LocatorConfigError("plan_card_root: %r is not a plan action locator" % key)
+    roots = _scope_roots("plan_card", ctx, key)
+    return roots[0] if roots else None
 
 
 def _base_match(n: Node, ent: dict) -> bool:

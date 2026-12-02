@@ -50,11 +50,11 @@ class EditOlderCardGuardTests(unittest.TestCase):
             if "children" in d:
                 d["children"] = [c for c in d["children"] if c.get("id") != "plan2_start"]
         tree = AutoTree(spec)
-        with self.assertRaises((steps.StepError, locators.LocatorMiss)) as cm:
+        with self.assertRaises(locators.LocatorMiss) as cm:
             steps.edit_plan(tree, locs(), cfg(turn_timeout_s=1), BOUND, "2번 단계를 빼 주세요.")
         self.assertEqual(acts(tree), [])
-        if isinstance(cm.exception, steps.StepError):
-            self.assertNotEqual(cm.exception.code, "UI_TIMEOUT")
+        self.assertEqual(cm.exception.payload["locator"], "plan_edit")
+        self.assertEqual(cm.exception.payload["hint"], locators.NO_ENABLED_START_HINT)
 
 
 if __name__ == "__main__":

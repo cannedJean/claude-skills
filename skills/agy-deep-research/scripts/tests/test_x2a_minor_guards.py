@@ -91,5 +91,45 @@ class EditPrevCancelUrlTests(DriverHarness):
         self.assertEqual(acts(tree)[:1], [("act", "plan1_edit", "invoke")])   # plan_edit is not skipped
 
 
+class FailureHintTests(unittest.TestCase):
+    def test_m4_user_query_after_card_has_its_own_hint(self):
+        res = {"step": "approve", "code": "ALREADY_STARTED", "exit_code": 2, "confirm_clicked": False,
+               "details": {"signal": "user_query_after_card"}}
+        self.assertEqual(dr.failure_hint(res, "ALREADY_STARTED"), dr.USER_QUERY_AFTER_CARD_HINT)
+        self.assertIn("new job", dr.USER_QUERY_AFTER_CARD_HINT)
+        other = dict(res, details={"signal": "research_status"})
+        self.assertEqual(dr.failure_hint(other, "ALREADY_STARTED"), dr.RESEARCH_LATER_HINT)
+
+    def test_m5_surface_ending_a_research_wait_says_collect_later(self):
+        for res in ({"step": "collect"}, {"step": "approve", "confirm_clicked": True},
+                    {"step": "auto", "confirm_clicked": True}):
+            with self.subTest(res=res):
+                self.assertEqual(dr.failure_hint(dict(res, code="UNEXPECTED_SURFACE"), "UNEXPECTED_SURFACE"),
+                                 dr.SURFACE_RESEARCH_HINT)
+        self.assertIn("collect", dr.SURFACE_RESEARCH_HINT)
+        self.assertNotEqual(dr.failure_hint({"step": "approve", "confirm_clicked": False}, "UNEXPECTED_SURFACE"),
+                            dr.SURFACE_RESEARCH_HINT)   # nothing was clicked: no research to collect
+        self.assertEqual(rdr.exit_code_for("UNEXPECTED_SURFACE"), 3)
+
+
+class PublicLocatorHelperTests(unittest.TestCase):
+    def test_m6_public_helpers(self):
+        import locators
+        self.assertTrue(locators.href_on_host("https://gemini.google.com/app", locators.HREF_HOST))
+        for bad in ("http://gemini.google.com/app", "https://evil.example/app", "https://gemini.google.com.evil.example",
+                    "", None, "https://[::1"):
+            self.assertFalse(locators.href_on_host(bad, locators.HREF_HOST), bad)
+        spec = load("plan_flow_ko.json")
+        spec["state"] = "cancelled"
+        tree = AutoTree(spec)
+        doc = tree.snapshot(next(d.id for d in tree.documents() if d.value == BOUND))
+        ctx = locators.LocatorContext(tree, doc, locs(), privacy.allowed_ids(doc))
+        self.assertEqual(locators.plan_card_root(ctx, "plan_edit").automation_id,
+                         "model-response-message-content-c1")
+        for d in [n for n, _ in doc.walk() if n.id == "plan1_start"]:
+            d.enabled = False
+        self.assertIsNone(locators.plan_card_root(ctx, "plan_edit"))
+
+
 if __name__ == "__main__":
     unittest.main()

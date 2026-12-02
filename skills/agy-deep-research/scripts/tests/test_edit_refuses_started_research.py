@@ -43,6 +43,15 @@ class EditRefusesStartedResearchTests(unittest.TestCase):
         self.assertEqual(exc.details["signal"], "user_query_after_card")
         self.assertEqual(acts(tree), [])
 
+    def test_a_started_research_without_any_start_button_is_already_started_not_no_plan_card(self):
+        # M2: the ALREADY_STARTED guard runs before NO_PLAN_CARD (only the plan-control turns are needed for it)
+        spec = load("research_flow_ko.json")
+        spec["state"] = "r06"
+        remove(spec, "plan1_start", ["r06"])   # the card keeps plan_edit / retry: a plan-control turn, no start
+        tree, exc = self._edit(spec)
+        self.assertEqual(exc.code, "ALREADY_STARTED")
+        self.assertEqual(acts(tree), [])
+
 
 if __name__ == "__main__":
     unittest.main()

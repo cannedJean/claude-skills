@@ -147,6 +147,16 @@ PLAN_CARD_STALE_AUTO_HINT = (
     "nothing was clicked: the plan card this auto run made is not startable as it was (a turn follows it, its start "
     "is gone or its countdown still runs). An auto job has no reviewed plan to read again: start a new job."
 )
+USER_QUERY_AFTER_CARD_HINT = (
+    "a user turn follows the plan card (a research start, or feedback that got no revised plan): check the "
+    "conversation with `status`; if a research runs there, run `collect` later; if none runs, start a new job. "
+    "Nothing was clicked by this step."
+)
+SURFACE_RESEARCH_HINT = (
+    "a window outside the Gemini conversation (a crash-reporting or settings dialog) appeared in the app, so the wait "
+    "ended and nothing more was clicked. The research may still finish in this job's own conversation: once the "
+    "dialog is closed, run `collect` later (never approve again)."
+)
 PLAN_STEP_HINT = (
     "another job or the user moved the shared Gemini page during this step; nothing from it was used. Repeat the step "
     "when no other job is driving the Gemini app (one job drives the app at a time)."
@@ -322,8 +332,13 @@ def failure_hint(res: dict, code: str) -> str | None:
         return PROVENANCE_HINT
     if code == "REPORT_FILE_MISSING":
         return "nothing was saved; the result was set aside, so the next `collect` fetches the report again"
+    if code == "ALREADY_STARTED" and (res.get("details") or {}).get("signal") == "user_query_after_card":
+        return USER_QUERY_AFTER_CARD_HINT
     if code in RESEARCH_LATER_CODES:
         return RESEARCH_LATER_HINT
+    if code == "UNEXPECTED_SURFACE" and (res.get("step") == "collect" or (
+            res.get("step") in ("approve", "auto") and res.get("confirm_clicked"))):
+        return SURFACE_RESEARCH_HINT   # it ended a research wait (exit code unchanged)
     if code == "PLAN_CARD_STALE":
         return PLAN_CARD_STALE_AUTO_HINT if res.get("step") == "auto" else PLAN_CARD_STALE_HINT
     if code != "CONVERSATION_MISMATCH":

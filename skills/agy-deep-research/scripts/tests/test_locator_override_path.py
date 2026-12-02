@@ -56,5 +56,6 @@ class LocatorOverridePathTests(unittest.TestCase):
                              ["연구 시작", "Start research"])
             self.assertEqual(dr._override_keys(), [])
 
+
 if __name__ == "__main__":
     unittest.main()
