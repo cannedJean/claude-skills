@@ -416,6 +416,29 @@ def text_arg(features, feat_key, flag_file, flag_text, path, what):
     return [flag_text, text]
 
 
+def run_tree(argv, timeout, env=None, cwd=None):
+    """subprocess.run with a bound that holds: on timeout the whole process tree is killed (the venv python.exe is a
+    redirector that starts the real interpreter as a child; killing only the redirector leaves the orphan holding the
+    pipes, so a plain run() would block in communicate() long after `timeout`). Raises TimeoutExpired promptly."""
+    kw = {"start_new_session": True} if os.name != "nt" else {}
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace", env=env, cwd=cwd, **kw)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for _ in range(2):   # a child that outlives the first kill gets a second one; the drain stays bounded
+            kill_tree(proc)
+            try:
+                proc.communicate(timeout=3)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:  # noqa: BLE001
+                break
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def probe_page(req, py, timeout=45, job=None):
     """Read-only look at the conversation through the driver's `--step probe` (`py`: the interpreter, or the argv
     prefix resolve_python returned; a bare interpreter runs isolated too). The probe binds the page only when the app
@@ -438,8 +461,7 @@ def probe_page(req, py, timeout=45, job=None):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     env.update({str(k): str(v) for k, v in extra_env.items()})
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL, env=env, cwd=job or None)
+        r = run_tree(argv, timeout=timeout, env=env, cwd=job or None)
     except Exception as e:  # noqa: BLE001 - the probe is best effort
         return {"error": scrub_text(str(e)[-300:])}
     lines = (r.stdout or "").strip().splitlines()
@@ -904,7 +926,7 @@ def do_step(job, req, relay_dir, result_path):
                     res.update({"status": "error", "code": "CONFIRM_MISSING", "exit_code": 2, "probe": probe_info,
                                 "driver_started": False,
                                 "message": "no active '연구 시작' button on the conversation: nothing to approve (countdown fired, research already started, or wrong card)",
-                                "hint": "the caller runs status, then collect if a research is running there, otherwise a new plan"})
+                                "hint": "the caller runs status, then collect if a research is running there; otherwise read the plan again with edit, or start a new job"})
                     write_result(result_path, res)
                     return res, 2
                 exp_url, exp_cards = req.get("expected_url"), req.get("expected_plan_count")

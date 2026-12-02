@@ -340,7 +340,7 @@ class ProbeStepTests(DriverHarness):
         self.assertIs(type(info["plan_cards"]), int)
         self.assertEqual(tree.actions, [])  # read-only
         done = subprocess.CompletedProcess([], rc, stdout=out, stderr=err)
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done):
+        with mock.patch.object(relay_step, "run_tree", return_value=done):
             got = relay_step.probe_page({"resume_url": BOUND, "driver": rdr.__file__}, sys.executable)
         self.assertNotIn("error", got)
         self.assertEqual((got["active_confirm"], got["plan_cards"]), (1, 1))
@@ -365,7 +365,7 @@ class ProbeStepTests(DriverHarness):
         last = self.last_json(out)
         self.assertEqual((last["status"], last["code"]), ("error", "CONVERSATION_MISMATCH"))
         done = subprocess.CompletedProcess([], rc, stdout=out, stderr=err)
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done):
+        with mock.patch.object(relay_step, "run_tree", return_value=done):
             got = relay_step.probe_page({"resume_url": OTHER, "driver": rdr.__file__}, sys.executable)
         self.assertIn("error", got)
 
@@ -774,7 +774,7 @@ class RelayContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as job:
             done = subprocess.CompletedProcess([], 0, stdout='{"start_enabled": false, "plan_cards": 1, "url": "u"}\n',
                                                stderr="")
-            with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run:
+            with mock.patch.object(relay_step, "run_tree", return_value=done) as run:
                 relay_step.probe_page({"resume_url": BOUND, "driver": rdr.__file__}, sys.executable, job=job)
             argv = run.call_args.args[0]
             self.assertEqual(argv[argv.index("--job-dir") + 1], job)

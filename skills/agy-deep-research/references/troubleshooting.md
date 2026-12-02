@@ -62,7 +62,7 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 |---|---|---|
 | `JOB_WORKER_RUNNING` with a `worker_pid` | The job's detached worker still runs | Wait, or `collect` (it streams the worker). Nothing was changed |
 | `JOB_WORKER_RUNNING` with `worker_pid: null` | agy left only `relay/<step>_worker.log` (or `started.json` is unreadable): a worker may run with no recorded pid. The job is `running`; its tracer keeps running until the worker writes this step's result or the tracer's time limit ends | Tell the user. A later `collect` finalizes the report if that worker wrote one. If it keeps refusing once no worker runs, start a new job; a new job cannot bind this conversation while this job owns it |
-| `RELAY_NO_WORKER` | agy's relay wrote neither `started.json` nor `result.json` for `approve` / `auto` (`agy_rc`) | `status` (did a research start?), `preflight` for agy. The job is `error`: `plan` again or a new job |
+| `RELAY_NO_WORKER` | agy's relay wrote neither `started.json` nor `result.json` for `approve` / `auto` (`agy_rc`) | `status` (did a research start?), `preflight` for agy. A click cannot be ruled out (a worker spawned in the WMI window may run unmeasured): check `status` and run `collect` later before considering a new plan; never `approve` again. The job is `error` |
 | `OUTPUT_NOT_CLEARED` | A file already at the staged report path could not be moved aside; the driver did not start | Report it (something holds the file). After `collect`: collect again once it is free. After `approve` / `auto`: `plan` again or a new job |
 | `WORKER_DIED` | The worker exited without a result | Collect later |
 | `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker | `status`, then collect later |
@@ -89,6 +89,6 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 
 ## Known limitations
 
-- **WMI spawn window.** On the WMI spawn path, a worker started in the instant before its `relay/<step>_worker.log` exists is not detectable: `approve` / `auto` report `RELAY_NO_WORKER` although such a worker may run unmeasured.
+- **WMI spawn window.** On the WMI spawn path, a worker started in the instant before its `relay/<step>_worker.log` exists is not detectable: `approve` / `auto` report `RELAY_NO_WORKER` although such a worker may run unmeasured. A click cannot be ruled out, so `collect` later before any new plan; never `approve` again.
 - **No COM call timeouts** in `doctor`, `signin` and `app close`.
 - **No conversation re-entry.** Nothing opens a job's conversation again once the hidden instance left it; only the research wait's single stall recovery returns to it, through a sidebar link that must be visible.

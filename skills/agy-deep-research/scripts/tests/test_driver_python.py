@@ -98,7 +98,7 @@ class RelayDriverPythonTests(unittest.TestCase):
         done = subprocess.CompletedProcess([], 0, stdout='{"start_enabled": false, "url": "%s"}\n' % BOUND, stderr="")
         req = {"relay_version": 2, "step": "probe", "seq": 1, "driver": self.driver, "resume_url": BOUND,
                "python": self.py}
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(relay_step, "run_tree", return_value=done) as run:
             res, code = relay_step.do_step(self.job, req, self.relay, os.path.join(self.relay, "result.json"))
         self.assertEqual((res["status"], code), ("probed", 0), res)
         self.assertEqual(run.call_args.args[0][:5], [os.path.abspath(self.py), *ISO, self.driver])
@@ -108,7 +108,7 @@ class RelayDriverPythonTests(unittest.TestCase):
                                            % BOUND, stderr="")
         req = {"relay_version": 2, "step": "approve", "seq": 1, "driver": self.driver, "resume_url": BOUND,
                "output": os.path.join(self.job, "r.md"), "timeout": 1200, "python": self.py}
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run, \
+        with mock.patch.object(relay_step, "run_tree", return_value=done) as run, \
                 mock.patch.object(relay_step, "run_driver") as rd:
             res, _code = relay_step.do_step(self.job, req, self.relay, os.path.join(self.relay, "result.json"))
         rd.assert_not_called()   # no active start button: CONFIRM_MISSING before the driver

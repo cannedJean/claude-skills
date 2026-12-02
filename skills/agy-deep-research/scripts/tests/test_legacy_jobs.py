@@ -243,7 +243,7 @@ class RelayProbeTestCase(unittest.TestCase):
         req = {"resume_url": "https://gemini.google.com/app/abc", "cdp_url": "http://127.0.0.1:1",
                "driver": str(SCRIPTS_DIR / "run_deep_research.py")}
         done = subprocess.CompletedProcess([], 0, stdout='{"start_enabled": false, "url": "https://gemini.google.com/app/abc"}\n', stderr="")
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(relay_step, "run_tree", return_value=done) as run:
             info = relay_step.probe_page(req, sys.executable)
         argv = run.call_args[0][0]
         self.assertEqual(argv[0], sys.executable)
@@ -261,7 +261,7 @@ class RelayProbeTestCase(unittest.TestCase):
         req = {"resume_url": "https://gemini.google.com/app/abc", "driver": str(SCRIPTS_DIR / "run_deep_research.py")}
         done = subprocess.CompletedProcess([], 3, stdout='{"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"}\n',
                                            stderr="")
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(relay_step, "run_tree", return_value=done) as run:
             info = relay_step.probe_page(req, sys.executable)
         run.assert_called_once()
         self.assertIn("error", info)
@@ -306,7 +306,7 @@ class RelayPlanChangedTestCase(unittest.TestCase):
         class _Ran(Exception):
             pass
 
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done), \
+        with mock.patch.object(relay_step, "run_tree", return_value=done), \
                 mock.patch.object(relay_step, "run_driver", side_effect=_Ran()) as run_driver:
             try:
                 res, code = relay_step.do_step(self.job, req, self.relay_dir, self.result_path)
@@ -387,7 +387,7 @@ class RelayProbeContractTestCase(unittest.TestCase):
         req = {"resume_url": self.URL, "driver": self.driver}
         req.update(req_extra or {})
         done = subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(relay_step, "run_tree", return_value=done) as run:
             return relay_step.probe_page(req, sys.executable), run
 
     def test_probe_without_boolean_start_enabled_is_an_error(self) -> None:
@@ -434,7 +434,7 @@ class RelayProbeContractTestCase(unittest.TestCase):
         class _Ran(Exception):
             pass
 
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done), \
+        with mock.patch.object(relay_step, "run_tree", return_value=done), \
                 mock.patch.object(relay_step, "run_driver", side_effect=_Ran()) as run_driver:
             try:
                 res, code = relay_step.do_step(self.job, req, self.relay_dir, self.result_path)
@@ -465,7 +465,7 @@ class RelayProbeContractTestCase(unittest.TestCase):
                "output": os.path.join(self.job, "report.md"), "timeout": 60}
         done = subprocess.CompletedProcess([], 0, stdout='{"start_enabled": false, "plan_cards": 1, "url": "%s"}\n'
                                            % self.URL, stderr="")
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done), \
+        with mock.patch.object(relay_step, "run_tree", return_value=done), \
                 mock.patch.object(relay_step, "run_driver") as run_driver:
             res, code = relay_step.do_step(self.job, req, self.relay_dir, self.result_path)
         run_driver.assert_not_called()

@@ -18,11 +18,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from fake_venv import make_fake_venv  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
+from fake_venv import make_fake_venv  # noqa: E402
 
 import deep_research as dr  # noqa: E402
 import fg_tracer as ft  # noqa: E402

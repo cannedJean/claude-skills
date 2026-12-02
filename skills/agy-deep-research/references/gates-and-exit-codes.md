@@ -69,7 +69,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | `LEGACY_BROWSER_MODE` | A job of a removed browser mode (output shows `out_path`, `out_exists`) | Start a new job with the same prompt and goal |
 | `JOB_WORKER_RUNNING` | This job's detached worker (`worker_pid`) is still running; nothing was changed | Wait, or `collect` (it streams the running worker) |
 | `JOB_WORKER_RUNNING` with `worker_pid: null` | A worker may run with no recorded pid: agy left only `relay/<step>_worker.log`, or `started.json` is unreadable. The job is `running`, its tracer keeps running until the worker writes this step's result or the tracer's time limit ends | Tell the user. Later `collect` finalizes the report if that worker wrote one; if it keeps refusing once no worker runs, start a new job (a new `collect --url` of that conversation is refused while this job owns it, `CONVERSATION_URL_CONFLICT`) |
-| `RELAY_NO_WORKER` | `approve` / `auto`: agy's relay wrote neither `relay/started.json` nor `relay/result.json` (`agy_rc` is agy's exit code). Nothing from the step is used; the tracer was stopped and checked | `status`; check agy (`preflight`). The job is in `error`: `plan` again or start a new job |
+| `RELAY_NO_WORKER` | `approve` / `auto`: agy's relay wrote neither `relay/started.json` nor `relay/result.json` (`agy_rc` is agy's exit code). Nothing from the step is used; the tracer was stopped and checked | `status`; check agy (`preflight`). A click cannot be ruled out: a worker spawned in the WMI window may run unmeasured. Check `status` and run `collect` later before considering a new plan; never `approve` again. The job is in `error` |
 | `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker's result | `status`, then collect later |
 | `WORKER_DIED` (3) | The worker exited without a result | Collect later (it re-attaches to the job's own conversation) |
 | `NO_RELAY_RESULT` (3) | agy wrote no `relay/result.json` (`agy_rc`) | `preflight` (agy signed in?); repeat the step once |
@@ -78,6 +78,8 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | `REPORT_QUALITY_GATE_FAILED` / `REPORT_STRUCTURE_INVALID` | Report under 400 characters, or no Markdown heading | Show the user `relay/report_<seq>.md`; a new job with a fixed prompt |
 | `FOREGROUND_INVARIANT_VIOLATED` | R6 violated in this step, or in an earlier step found now (`driver_code`) | The job is spent; tell the user; new job only after the cause is known (app-mode.md, "R6") |
 | `FOREGROUND_UNMEASURED` | The R6 tracer did not measure the step (`foreground_invariant.reason`) | Nothing from the step is used. Fix the cause (Windows, `LOCALAPPDATA` set, `scripts/fg_tracer.py` present and startable); repeat the step (a repeated `plan` makes a new conversation; after `approve` / `auto`, collect later) |
+
+A `collect` that starts a new relay step while the job's current step left an error result (for example an `approve --no-wait` whose worker failed) first copies that result's `seq`, `step`, `status`, `code`, `message`, `exit_code` and `confirm_clicked` to `job.json` `previous_result`.
 
 ### Setup, doctor, signin, app (`deep_research.py`)
 
@@ -161,8 +163,6 @@ Every step that ends in `approve`, `collect` or `auto` still carries the researc
 ### Recovery after `CONVERSATION_MISMATCH` or `REPORT_PROVENANCE_MISSING`
 
 1. Nothing was saved to the job or to `--out`; an earlier accepted report is untouched. The refused result, staged report and progress are kept as `relay/rejected_<seq>.*` and listed in `job.json` `rejections`.
-
-A `collect` that starts a new relay step while the job's current step left an error result (for example an `approve --no-wait` whose worker failed) first copies that result's `seq`, `step`, `status`, `code`, `message`, `exit_code` and `confirm_clicked` to `job.json` `previous_result`.
 2. `REPORT_PROVENANCE_MISSING`: the agy-side driver copy is older than this skill: `setup` (then `preflight` shows `in_sync`), then `collect`.
 3. `CONVERSATION_MISMATCH` while no other job ran (the url changed, a transient read): repeat the refused step once (`approve` refused before its click leaves the plan awaiting approval; `edit` with `prompt_sent: false` leaves the reviewed plan unchanged).
 4. `CONVERSATION_MISMATCH` because another job's `plan` or `app close` replaced the conversation: this job cannot be continued by the skill. Tell the user; the conversation stays in the account's Gemini history (the `url`). A new job starts over.

@@ -58,7 +58,7 @@ class CollectGateResearchStartedTests(ResearchHarness):
         req = {"relay_version": 2, "step": "collect", "seq": seq, "driver": self.driver, "resume_url": BOUND,
                "output": self.out_path, "timeout": 1200}
         fake_run = make_run(driver_stdout(provenance_id=BOUND_ID, title=REPORT_H1))
-        with mock.patch.object(relay_step.subprocess, "run", side_effect=inproc_probe), \
+        with mock.patch.object(relay_step, "run_tree", side_effect=inproc_probe), \
                 mock.patch.object(relay_step, "run_driver", return_value=fake_run) as p_run:
             res, code = relay_step.do_step(self.job_dir, req, self.relay_dir, self.result_path)
         self.assertEqual(acts(tree), [])   # the probe is read-only
@@ -87,7 +87,7 @@ class ProbePageContractTests(unittest.TestCase):
     def probe(self, stdout):
         req = {"resume_url": self.URL, "driver": rdr.__file__}
         done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
-        with mock.patch.object(relay_step.subprocess, "run", return_value=done):
+        with mock.patch.object(relay_step, "run_tree", return_value=done):
             return relay_step.probe_page(req, sys.executable)
 
     def test_research_started_must_be_a_bool_when_present(self):
