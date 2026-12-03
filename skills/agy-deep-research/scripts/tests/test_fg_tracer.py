@@ -1457,6 +1457,21 @@ class OrchestratorTracerTests(unittest.TestCase):
             rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
         self.assertEqual((rc, res["status"], relay.call_count), (0, "completed", 1), res)
 
+    def test_collect_later_works_after_an_unmeasured_approve(self):
+        """Its hint says so: the refused report is never used, a new measured collect step reads it again."""
+        self._dead_worker_job([{"event": "start", "run": "prev"}])   # killed: no end record
+        self._fake_report_relay(self.job_dir, "approve", 2)
+        (self.relay / "started.json").unlink(missing_ok=True)
+        dr.write_json_atomic(self.relay / "result.json",
+                             dict(json.loads((self.relay / "result.json").read_text(encoding="utf-8")), confirm_clicked=True))
+        popen, _ = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", return_value=False),                 mock.patch.object(dr, "invoke_agy_relay", side_effect=self._fake_report_relay) as relay:
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+            self.assertEqual((rc, res["code"], relay.call_count), (2, "FOREGROUND_UNMEASURED", 0), res)
+            self.assertIn("`collect` later", res["hint"])
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        self.assertEqual((rc, res["status"], relay.call_count), (0, "completed", 1), res)
+
     def test_r4_collect_case3_enforces_the_saved_violation_before_a_new_relay(self):
         self._dead_worker_job([{"event": "start", "run": "prev"},
                                {"event": "end", "run": "prev", "reason": "stop_file", "violated": True, "samples": 5,

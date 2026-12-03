@@ -5,7 +5,8 @@ Runs one step on the Gemini desktop app through Windows UI Automation on the too
 
   plan    new chat -> model / thinking level -> Deep Research -> prompt -> send; prints `[CONVERSATION] {...}` once
           the chat's URL binds, then cancels the plan card's countdown and prints the
-          `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count" (plan-control turns)}.
+          `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count" (plan-control turns),
+          "cancel" (how the countdown was stopped)}.
   edit    on --resume-url: `연구 계획 수정` -> feedback -> send -> the revised card (countdown cancelled) -> the same block
           (event on_plan_revised). The previous step's cancel result comes from <job>/relay/driver_state.json.
   probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "research_started": bool,
@@ -736,7 +737,8 @@ def _hook_block(payload: dict) -> None:
 
 
 def _plan_payload(event: str, url: str, res: dict) -> dict:
-    return {"event": event, "status": "plan_ready", "url": url, "plan": res["plan_text"], "plan_count": res["cards"]}
+    return {"event": event, "status": "plan_ready", "url": url, "plan": res["plan_text"], "plan_count": res["cards"],
+            "cancel": res["cancel"]}
 
 
 def _thinking_candidates(wanted: Optional[str]) -> list:

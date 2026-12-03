@@ -39,6 +39,8 @@ request.json fields
   env             {NAME: value} added to the driver's environment (a detached worker does not inherit the caller's)
   allow_probe_error
                   collect: true runs the driver even when the read-only probe failed (deep_research.py sends false)
+  start_clicked   collect: true when an earlier step of this job clicked the start: the COLLECT_WOULD_START gate is skipped
+                  (the window may not have re-rendered; the driver's collect step never clicks)
   (an old request's endpoint field `cdp_url` is ignored)
 
 `collect` never starts a research: the driver's `--step collect` never invokes anything but the stall recovery
@@ -59,7 +61,8 @@ result.json: status (plan_ready | plan_revised | completed | started | probed | 
 conversation_id, conversation_url, report_title, plan, plan_count, plan_chars, prompt_sent, edit_button_clicked,
 confirm_clicked, app_status, navigated, retried, probe, details, stderr_tail, report_file, report_chars, sources_count,
 elapsed_s, stdout_log, stderr_log, pid, exit_code, step, seq, relay_version, finished_at; driver_started false on an
-approve gate refusal (CONVERSATION_MISMATCH, CONFIRM_MISSING, PLAN_CHANGED: the driver never ran, nothing was clicked);
+approve / collect gate refusal (the driver never ran, nothing was clicked); driver_record true when the code is the
+driver's own error record; cancel on a plan / edit (how the countdown was stopped);
 report_conversation_id, report_url, rejected_report on a refused report; previous on STEP_ALREADY_ACTED. approve / collect / auto also carry
 the research meta the driver printed on its last `[RESEARCH_META] {...}` line before the report block (success and
 error alike, whitelisted keys only, scrubbed): host_mode, switches, longest_no_change_s, recoveries,
@@ -676,6 +679,7 @@ def classify(run, step):
         if code == "CONVERSATION_MISMATCH" and step in ("plan", "edit"):
             hint = PLAN_MISMATCH_HINT
         extra = {"details": scrub_text(rec["details"])} if rec.get("details") else {}
+        extra["driver_record"] = True
         return Fail(code, scrub_text(str(rec.get("message") or code)), exit_code, hint, **extra)
     for needle, code, exit_code, hint in FAILURES:
         if needle in text:
@@ -873,6 +877,8 @@ def do_step(job, req, relay_dir, result_path):
     except (OSError, ValueError):
         prev = None
     if prev and prev.get("seq") == seq and any(prev.get(k) for k in ACTED_FLAGS):
+        if prev.get("status") in ("plan_ready", "plan_revised", "completed"):
+            return prev, 0   # run again by mistake: the successful result stands
         res = base_result(req)
         res.update({"status": "error", "code": "STEP_ALREADY_ACTED", "exit_code": 2, "previous": {k: prev.get(k) for k in ("status", "code", "prompt_sent", "edit_button_clicked", "confirm_clicked", "url")},
                     "message": "this request already acted on the Gemini app (prompt/feedback typed or start clicked); not running the driver again",
@@ -946,7 +952,7 @@ def do_step(job, req, relay_dir, result_path):
             probe_info = probe_page(req, py, job=job)
             if probe_info.get("error") and not req.get("allow_probe_error"):
                 res = base_result(req)
-                res.update({"status": "error", "code": "COLLECT_PROBE_FAILED", "exit_code": 3, "probe": probe_info,
+                res.update({"status": "error", "code": "COLLECT_PROBE_FAILED", "exit_code": 3, "probe": probe_info, "driver_started": False,
                             "message": f"the read-only page probe failed ({probe_info.get('error')}); without it collect cannot rule out a pending plan",
                             "hint": "fix the environment (the Gemini app and its driver must be available) and collect again"})
                 write_result(result_path, res)
@@ -954,16 +960,16 @@ def do_step(job, req, relay_dir, result_path):
             why = probe_conversation_mismatch(req, probe_info) if not probe_info.get("error") else None
             if why:
                 res = base_result(req)
-                res.update({"status": "error", "code": "CONVERSATION_MISMATCH", "exit_code": 2, "probe": probe_info,
+                res.update({"status": "error", "code": "CONVERSATION_MISMATCH", "exit_code": 2, "probe": probe_info, "driver_started": False,
                             "message": why, "hint": MISMATCH_HINT})
                 write_result(result_path, res)
                 return res, 2
-            if collect_would_start(probe_info):
+            if not req.get("start_clicked") and collect_would_start(probe_info):
                 res = base_result(req)
                 res.update({"status": "error", "code": "COLLECT_WOULD_START", "exit_code": 2, "probe": probe_info,
                             "message": "the plan card still has an active '연구 시작' button and no research signal "
                                        "follows it: the research has not started",
-                            "hint": "this is a pending plan, not a running research; the caller approves it (approve --reason) or edits it"})
+                            "hint": "this is a pending plan, not a running research; nothing was clicked"})
                 write_result(result_path, res)
                 return res, 2
     if req.get("show"):
@@ -1023,7 +1029,8 @@ def do_step(job, req, relay_dir, result_path):
             write_result(result_path, res)
             return res, 2
         res.update({"status": "plan_ready" if step == "plan" else "plan_revised", "event": payload.get("event"), "url": payload.get("url"),
-                    "plan": payload.get("plan"), "plan_count": payload.get("plan_count"), "plan_chars": len(payload.get("plan") or "")})
+                    "plan": payload.get("plan"), "plan_count": payload.get("plan_count"),
+                    "cancel": payload.get("cancel"), "plan_chars": len(payload.get("plan") or "")})
         write_result(result_path, res)
         return res, 0
     # Conversation identity: the report counts only with this run's provenance line, naming the job's conversation

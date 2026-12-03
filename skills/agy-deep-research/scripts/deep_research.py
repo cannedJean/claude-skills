@@ -152,6 +152,17 @@ RESEARCH_LATER_HINT = (
     "the research may still be running, or already finished, in this job's own conversation: run `collect` later "
     "(never approve again). A stall or a missing return link refreshed nothing more than the one recovery allowed."
 )
+LEFT_CONVERSATION_HINT = (
+    "the one recovery left the hidden app on a new chat, and no step opens this job's conversation again, so collecting "
+    "cannot work. The research may still finish on Gemini's side: the user reads it in their Gemini history (the job's url)."
+)
+WOULD_START_PENDING_HINT = "the plan still awaits approval: review it, then `approve` it or change it with `edit`"
+WOULD_START_LOST_HINT = ("no research runs in this job's conversation, and the job's state no longer allows approving or "
+                         "editing its plan: start a new job")
+EDIT_FALLBACK_NOTE = ("the countdown was stopped through the plan's edit button, so `approve` refuses this plan: send "
+                      "feedback with `edit` first, then approve the revised plan")
+UNTOUCHED_HINT = ("nothing was typed or clicked and the reviewed plan still stands: fix the cause (see relay_result), then "
+                  "repeat the step")
 PLAN_CARD_STALE_HINT = (
     "nothing was clicked: the plan card on screen is not the one this job reviewed (or no reviewed plan state was "
     "recorded for this conversation). Read the current plan again (edit) or start a new job; never approve blind."
@@ -343,6 +354,14 @@ APPROVE_NOTHING_CLICKED_CODES = ("CONVERSATION_MISMATCH", "PLAN_CARD_STALE")
 APPROVE_RELAY_GATE_CODES = ("PLAN_CHANGED", "CONFIRM_MISSING")
 
 
+def touched_nothing(res: dict) -> bool:
+    """The step failed before it typed or clicked anything, by positive evidence: the driver's own error record (or the
+    relay's, before it started the driver), no acted flag, and a code that does not say a research may have started."""
+    return bool((res.get("driver_record") is True or res.get("driver_started") is False)
+                and not any(res.get(k) for k in relay_step.ACTED_FLAGS)
+                and res.get("code") not in RESEARCH_LATER_CODES + ("UNREVIEWED_START", "COUNTDOWN_NOT_CANCELLED"))
+
+
 def approve_clicked_nothing(res: dict) -> bool:
     """An approve refused before anything was clicked (conversation identity, the driver's PLAN_CARD_STALE: the card
     on screen is not the reviewed, startable one, e.g. the edit fallback's canned turn follows it, or the relay's
@@ -351,7 +370,7 @@ def approve_clicked_nothing(res: dict) -> bool:
     if res.get("step") != "approve" or res.get("confirm_clicked"):
         return False
     code = res.get("code")
-    return code in APPROVE_NOTHING_CLICKED_CODES or (
+    return touched_nothing(res) or code in APPROVE_NOTHING_CLICKED_CODES or (
         code in APPROVE_RELAY_GATE_CODES and res.get("driver_started") is False)
 
 
@@ -359,7 +378,7 @@ def status_after_failure(job: dict, res: dict, code: str) -> str:
     status = job.get("status")
     if status == "completed":
         return "completed"   # an accepted report stays accepted when a later collect fails
-    if code == "COLLECT_WOULD_START" and status in PLAN_STATES:
+    if status in PLAN_STATES and (code == "COLLECT_WOULD_START" or code == res.get("code") and touched_nothing(res)):
         return status
     if approve_clicked_nothing(res) and job.get("plan_status_before_approve") in PLAN_STATES:
         return job["plan_status_before_approve"]   # nothing was clicked: the plan still awaits approval
@@ -373,6 +392,8 @@ def failure_hint(res: dict, code: str) -> str | None:
         return "nothing was saved; the result was set aside, so the next `collect` fetches the report again"
     if code == "ALREADY_STARTED" and (res.get("details") or {}).get("signal") == "user_query_after_card":
         return USER_QUERY_AFTER_CARD_HINT
+    if (res.get("details") or {}).get("left_conversation"):
+        return LEFT_CONVERSATION_HINT
     if code in RESEARCH_LATER_CODES:
         return RESEARCH_LATER_HINT
     if code == "UNEXPECTED_SURFACE":   # exit code unchanged (3)
@@ -384,6 +405,8 @@ def failure_hint(res: dict, code: str) -> str | None:
     if code == "PLAN_CARD_STALE":
         return PLAN_CARD_STALE_AUTO_HINT if res.get("step") == "auto" else PLAN_CARD_STALE_HINT
     if code != "CONVERSATION_MISMATCH":
+        if res.get("step") in ("approve", "auto") and res.get("confirm_clicked"):
+            return RESEARCH_LATER_HINT
         return None
     if approve_clicked_nothing(res):
         return APPROVE_AGAIN_HINT
@@ -407,11 +430,17 @@ def fail_job(job_dir: Path, job: dict, res: dict, code: str, msg: str, exit_code
                                                  "message": msg, "files": moved, "at": now_iso()})
         highlights = None if completed else []
         extra.setdefault("rejected_files", moved)
-    hint = failure_hint(res, code)
-    if hint:
-        extra.setdefault("hint", hint)
     adopt_pinned_conversation(job_dir, job, res)
     job["status"] = status or status_after_failure(job, res, code)
+    if res.get("confirm_clicked"):
+        job["start_clicked"] = True
+    hint = failure_hint(res, code)
+    if code == "COLLECT_WOULD_START":
+        hint = WOULD_START_PENDING_HINT if job["status"] in PLAN_STATES else WOULD_START_LOST_HINT
+    elif not hint and job["status"] in PLAN_STATES and touched_nothing(res):
+        hint = UNTOUCHED_HINT
+    if hint:
+        extra.setdefault("hint", hint)
     if not completed:   # a completed job keeps its accepted report's record; the refusal is in job["rejections"]
         job["error_code"] = code
         job["error_message"] = msg
@@ -2544,7 +2573,8 @@ def _enforce_fg_invariant(
             highlights=highlights,
             status=status,
             hint="ensure `python -I scripts/fg_tracer.py` can start on the default desktop (Windows, %LOCALAPPDATA% "
-                 "set) and write <job>/relay/foreground.jsonl; job steps have no visible-mode exemption",
+                 "set) and write <job>/relay/foreground.jsonl; job steps have no visible-mode exemption"
+                 + (". " + RESEARCH_LATER_HINT if isinstance(res, dict) and res.get("confirm_clicked") else ""),
             **extra,
         )
 
@@ -3044,6 +3074,12 @@ def finalize_completed_report(
 
 
 # --------------------------------------------------------------------------- lifecycle subcommands
+def _cancel_output(res: dict) -> dict:
+    """How the plan's countdown was stopped, with a note when that keeps the plan from being approved."""
+    cancel = res.get("cancel")
+    return {"cancel": cancel, **({"note": EDIT_FALLBACK_NOTE} if cancel == "edit_fallback" else {})}
+
+
 def cmd_plan(a) -> int:
     driver_py = driver_python()   # before the job is touched: UIA_UNAVAILABLE without the venv
     if not a.job and (getattr(a, "prompt", None) or getattr(a, "prompt_file", None)):
@@ -3112,7 +3148,7 @@ def cmd_plan(a) -> int:
     if dr_res.get("status") != "plan_ready":
         code = dr_res.get("code") or "PLAN_FAILED"
         msg = dr_res.get("message") or f"plan step failed with status {dr_res.get('status')!r}"
-        fail_job(job_dir, job, dr_res, code, msg, int(dr_res.get("exit_code") or 2), status="error",
+        fail_job(job_dir, job, dr_res, code, msg, int(dr_res.get("exit_code") or 2),
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
 
     # Conversation identity: the plan's conversation becomes the job's for every later step
@@ -3133,6 +3169,7 @@ def cmd_plan(a) -> int:
 
     for stale in ("error_code", "error_message"):
         job.pop(stale, None)
+    job.pop("start_clicked", None)   # a new conversation
     job.update({
         "status": "plan_ready",
         "url": plan_url,
@@ -3154,6 +3191,7 @@ def cmd_plan(a) -> int:
         "plan_count": job["plan_count"],
         "plan_file": str(plan_file),
         "plan": plan_text,
+        **_cancel_output(dr_res),
     }
     _attach_fg(out, fg, job)
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -3240,7 +3278,7 @@ def cmd_edit(a) -> int:
         msg = dr_res.get("message") or f"edit step failed with status {dr_res.get('status')!r}"
         # refused for identity before the edit button or the feedback touched the page: the reviewed plan stands
         # (the edit button alone only adds a canned turn; the reviewed plan changes only once feedback is typed)
-        untouched = code == "CONVERSATION_MISMATCH" and not dr_res.get("prompt_sent")
+        untouched = touched_nothing(dr_res) or (code == "CONVERSATION_MISMATCH" and not dr_res.get("prompt_sent"))
         fail_job(job_dir, job, dr_res, code, msg, int(dr_res.get("exit_code") or 2),
                  status=plan_status if untouched else "error",
                  foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
@@ -3279,6 +3317,7 @@ def cmd_edit(a) -> int:
         "plan_count": job["plan_count"],
         "plan_file": str(plan_file),
         "plan": plan_text,
+        **_cancel_output(dr_res),
     }
     _attach_fg(out, fg, job)
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -3542,7 +3581,7 @@ def cmd_status(a) -> int:
     if result and result.get("seq") == job.get("seq"):
         if result.get("status") == "completed" and status == "running":
             status = "ready_to_collect"
-        elif result.get("status") == "error":
+        elif result.get("status") == "error" and status not in PLAN_STATES:   # a restored plan still awaits approval
             status = "error"
     result_conv = conversation_id_from_url((result or {}).get("url")) if (result or {}).get("status") == "completed" else None
     job_conv = conversation_id_from_url(job.get("url"))
@@ -3567,6 +3606,17 @@ def cmd_status(a) -> int:
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
+
+
+def _click_logged(relay_dir: Path, job: dict) -> bool:
+    """A worker that died without a result: did its driver click the start? (the relay's own log of this seq)"""
+    for step in ("approve", "auto"):
+        for log_file in relay_dir.glob(f"{step}_{job.get('seq')}*.stdout.txt"):
+            with contextlib.suppress(OSError):
+                if any(ln.strip() == relay_step.LINE_CONFIRM for ln in
+                       log_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    return True
+    return False
 
 
 def cmd_collect(a) -> int:
@@ -3611,9 +3661,9 @@ def cmd_collect(a) -> int:
     if res_now and res_now.get("status") == "error" and res_now.get("seq") == job.get("seq") and approve_clicked_nothing(res_now):
         return finalize_completed_report(job_dir, job, res_now, out_path, fg_handle=saved_fg, a=a)
 
-    # Case 1: Current sequence already produced a completed result.json on disk (one whose trace died with its
-    # deep_research.py was refused as unmeasured: a new collect step reads the report again)
-    if not (saved_fg or {}).get("orphaned") and res_now and res_now.get("status") == "completed" and res_now.get("seq") == job.get("seq"):
+    # Case 1: Current sequence already produced a completed result.json on disk (one refused as unmeasured is never used:
+    # a new, measured collect step reads the report again)
+    if job.get("error_code") != "FOREGROUND_UNMEASURED" and res_now and res_now.get("status") == "completed" and res_now.get("seq") == job.get("seq"):
         # Drain any progress highlights
         highlights = list(job.get("progress_highlights") or [])
         progress_file = relay_dir / "progress.jsonl"
@@ -3657,6 +3707,8 @@ def cmd_collect(a) -> int:
         # e.g. `approve --no-wait` whose worker failed: its code would be lost with the result.json removed below
         job["previous_result"] = {k: res_now.get(k) for k in ("seq", "step", "status", "code", "message", "exit_code",
                                                               "confirm_clicked")}
+    if (res_now or {}).get("confirm_clicked") or _click_logged(relay_dir, job):
+        job["start_clicked"] = True
     seq = int(job.get("seq") or 0) + 1
     job["seq"] = seq
     job["out_path"] = str(out_path)
@@ -3687,6 +3739,8 @@ def cmd_collect(a) -> int:
     }
     if job.get("approval_reason"):
         req["allow_probe_error"] = False
+    if job.get("start_clicked"):
+        req["start_clicked"] = True
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"collect_{seq}-{os.getpid()}-{int(time.time() * 1000)}"

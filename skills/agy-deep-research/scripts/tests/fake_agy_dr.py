@@ -33,6 +33,10 @@ Scenarios (via `FAKE_AGY_SCENARIO` env var, default `perfect`):
   plan_no_id          `plan` returns a plan whose url names no conversation
   no_sources_report   approve/auto/collect report passes the quality gate but cites no source (sources_count 0)
   refusal_report      approve/auto/collect report is a headed refusal / error message with no sources
+  host_busy           every step fails with the driver's own `HOST_BUSY` record (exit 3, nothing typed or clicked)
+  host_busy_worker    the same for `approve`, written later by the detached worker
+  research_not_started  the worker clicked the start and saw no progress (`RESEARCH_NOT_STARTED`)
+  edit_fallback       `plan` had to stop the countdown through the edit button (cancel `edit_fallback`)
 """
 from __future__ import annotations
 
@@ -149,6 +153,11 @@ def error_result(req: dict, code: str, message: str, **extra) -> dict:
             "message": message, "exit_code": 2, "finished_at": now_iso(), **extra}
 
 
+def host_busy(req: dict) -> dict:
+    return error_result(req, "HOST_BUSY", "another step holds the host lock", driver_record=True, prompt_sent=False,
+                        edit_button_clicked=False, confirm_clicked=False) | {"exit_code": 3}
+
+
 def run_bg_worker(job_dir: Path, scenario: str) -> int:
     relay_dir = job_dir / "relay"
     req = json.loads((relay_dir / "request.json").read_text(encoding="utf-8"))
@@ -173,7 +182,15 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
                                                     confirm_clicked=False))
         return 0
 
+    if scenario == "host_busy_worker":
+        write_json_atomic(result_file, host_busy(req))
+        return 0
+
     pinned = pin_conversation(relay_dir, req, own_url(req, job_dir))
+    if scenario == "research_not_started":
+        write_json_atomic(result_file, error_result(req, "RESEARCH_NOT_STARTED", "no progress signal",
+                                                    driver_record=True, confirm_clicked=True, **pinned))
+        return 0
 
     delay = 0.35 if scenario == "long_running" else 0.03
     steps_progress = [
@@ -277,7 +294,11 @@ def main(argv=None) -> int:
 
     dr_payload = None
 
-    if step == "plan":
+    if scenario == "host_busy":
+        dr_payload = host_busy(req)
+        write_json_atomic(result_file, dr_payload)
+
+    elif step == "plan":
         if scenario == "plan_timeout":
             dr_payload = error_result(req, "PLAN_TIMEOUT", "Research Plan confirmation button did not appear within 180s.")
         elif scenario == "safety":
@@ -300,6 +321,7 @@ def main(argv=None) -> int:
                 **pinned,
                 "plan": plan_text,
                 "plan_count": 1,
+                "cancel": "edit_fallback" if scenario == "edit_fallback" else "cancel_button",
                 "plan_chars": len(plan_text),
                 "finished_at": now_iso(),
             }
@@ -330,6 +352,7 @@ def main(argv=None) -> int:
                 "url": url,
                 "plan": plan_text,
                 "plan_count": 2,
+                "cancel": "cancel_button",
                 "plan_chars": len(plan_text),
                 "finished_at": now_iso(),
             }
@@ -370,7 +393,7 @@ def main(argv=None) -> int:
             write_json_atomic(started_file, dr_payload)
 
     elif step == "collect":
-        if scenario == "collect_would_start":
+        if scenario == "collect_would_start" and not req.get("start_clicked"):
             dr_payload = error_result(req, "COLLECT_WOULD_START",
                                       "the plan card still has an active '연구 시작' button: the research has not started")
             write_json_atomic(result_file, dr_payload)

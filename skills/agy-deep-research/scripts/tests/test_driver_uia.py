@@ -132,7 +132,7 @@ class PlanStepTests(DriverHarness):
         line = out.splitlines()[conv[0]]
         self.assertEqual(relay_step.parse_conversation_line(line), {"conversation_id": BOUND_ID, "url": BOUND})
         self.assertEqual(payload, {"event": "on_plan_generated", "status": "plan_ready", "url": BOUND,
-                                   "plan": KO_PLAN, "plan_count": 1})
+                                   "plan": KO_PLAN, "plan_count": 1, "cancel": "cancel_button"})
         lines = out.splitlines()
         sent = [i for i, ln in enumerate(lines) if relay_step.LINE_PROMPT_SENT in ln]
         self.assertTrue(sent and sent[0] < conv[0], out)
@@ -274,7 +274,7 @@ class EditStepTests(DriverHarness):
         conv, hook, payload = blocks(out)
         self.assertLess(conv[0], hook[0])
         self.assertEqual(payload, {"event": "on_plan_revised", "status": "plan_ready", "url": BOUND,
-                                   "plan": KO_PLAN2, "plan_count": 2})
+                                   "plan": KO_PLAN2, "plan_count": 2, "cancel": "cancel_button"})
         self.assertIn(relay_step.LINE_PROMPT_SENT, out)
         st = self.driver_state()
         self.assertEqual((st["step"], st["cancel"], st["cards"]), ("edit", "cancel_button", 2))
