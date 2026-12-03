@@ -92,3 +92,27 @@ Not verified live: `auto`; `collect` through the agy relay; the research wait's 
 Report rendering defects to fix in `report_md.py`: the source list has no heading; inline citation markers are lost; the space before inline code is dropped ("메인.db").
 
 Still owed (see also section 6): refuse a Microsoft Store Python; default agy relay model; local paths in relay requests; recovery returns True with a live countdown when an earlier report panel is open. Then the whole-branch final review and G5.
+
+## 11. Remaining bugs fixed (2026-12-03, fakes only, each reviewed)
+
+This supersedes the "still owed" lists in sections 6 and 10.
+
+| Bug | Commits |
+|---|---|
+| Recovery could miss a running countdown beside an earlier report panel (R5) | 74cf820, bc7fded |
+| Report: space before inline code lost, source list without a heading | 44dcc05, bc7fded |
+| Microsoft Store Python: refused with `STORE_PYTHON_UNSUPPORTED`; agy never runs the relay with one | 0c881db, cc7daf3 |
+| Default relay model gone from agy: `flash` is now `gemini-4-hydrogen-<effort>` | c3ea347, cc7daf3 |
+| `confine_hook.py` was a SyntaxError before Python 3.12 | 060d5a7 |
+| A failed `doctor` dropped its foreground measurement | 1a89377 |
+| A bulleted source list counted as 0 sources | f84604f, cc7daf3 |
+| Local paths in what agy receives: documented, not removed (agy needs absolute paths) | a0656c6 |
+
+None of these fixes has been run against the real app.
+
+Open:
+- Inline citation markers in the report body: the saved fixture only holds a `자세히 알아보기` button. A live dump of that button expanded is needed.
+- The `pro` / `argon` relay aliases point at `gemini-4-argon`, which `agy models` did not list on 2026-12-02. Not changed: Argon also switches agy to a special mode, so the replacement is the user's choice.
+- Not verified live: `auto`, `collect` through the agy relay, the research wait's stall recovery.
+
+Next: whole-branch final review, then G5 (PR and replacing the installed copies, user approval).
