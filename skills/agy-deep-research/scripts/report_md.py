@@ -26,7 +26,7 @@ Rendering (to_markdown)
       Chromium splits a sentence into runs at inline code / emphasis / quote boundaries.
       Whitespace (incl. NBSP and newlines) is collapsed to one space. Paragraph boundaries are not in
       the tree, so one space is added when a run ends with sentence-final punctuation and the next
-      starts with a letter/digit; whitespace before a run starting with , . ; : ) is dropped.
+      starts with a letter/digit. All other whitespace is exactly what the runs carry ("메인 " + ".db").
       A Group without a block role (BLOCK_ROLES) holding only inline content is joined inline.
       Table cells (Chromium's own join of runs) also lose spaces before , . ; : ) and after (.
     - A control (Button, Edit, MenuItem, ..., embedded Document) is skipped but ends the paragraph:
@@ -34,8 +34,10 @@ Rendering (to_markdown)
     - Headings by HeadingLevel (`Node.heading`; role heading without a level -> 2).
     - Table (role grid/table) -> rows (role row) -> cells; a leaf cell's text is its Name (the live
       tree has no Text child in cells). First row is the GFM header; `|` escaped.
-    - List / ListItem -> "- " items. A run made only of hyperlinks (the sources list) -> one "- "
-      item per link.
+    - List / ListItem -> "- " items. A run made only of hyperlinks -> one "- " item per link.
+    - Such a run at the very end of a report with headings is the cited-sources list: numbered "1. " items (what
+      relay_step.count_sources and deep_research.py count) under `## 참고 출처 (Sources)`, which is not added when
+      the report already has a sources heading.
     - Only a Hyperlink whose URL (Value, else aria href) is http(s) becomes [text](url); others are
       plain text. The "새 창에서 열기" / "opens in a new window" suffix is dropped from link text.
 """
@@ -80,7 +82,7 @@ BLOCK_ROLES = frozenset({"heading", "list", "listitem", "table", "grid", "treegr
 _WS = re.compile(r"\s+")
 _HTTP = re.compile(r"^https?://", re.I)
 _SENT_END = re.compile(r"[.?!。][)\]\"'”’]*$")
-_LEAD_PUNCT = re.compile(r"^[,.;:)]")
+_SOURCES_HEADING = re.compile(r"^#{2,6} (?:\d+\. ?)?(?:참고 출처(?: ?\(Sources\))?|Sources)$", re.I)
 _CELL_SPACE_PUNCT = re.compile(r"\s+(?=[,.;:)](?:[\s,.;:)]|$))")
 _CELL_OPEN_SPACE = re.compile(r"\(\s+")
 
@@ -146,17 +148,13 @@ def _first_char(piece: str) -> str:
 
 def _join(parts) -> str:
     """Join inline runs with no separator, except: one space after sentence-final punctuation when the
-    next run starts with a letter/digit (flat sibling paragraphs), and whitespace before a run that starts
-    with , . ; : ) is dropped. Text inside one run is never changed."""
+    next run starts with a letter/digit (flat sibling paragraphs). The runs themselves are never changed."""
     acc = ""
     for p in parts:
         if not p:
             continue
-        if acc:
-            if _LEAD_PUNCT.match(p) and acc[-1].isspace():
-                acc = acc.rstrip()
-            elif _SENT_END.search(acc) and _first_char(p).isalnum():
-                acc += " "
+        if acc and _SENT_END.search(acc) and _first_char(p).isalnum():
+            acc += " "
         acc += p
     return acc
 
@@ -364,6 +362,10 @@ def _pieces(group: Node, allowed) -> List[tuple]:
     return out
 
 
+class _LinkRun(str):
+    """A rendered block made only of hyperlinks, one "- " line each."""
+
+
 def _blocks(node: Node, allowed, out: List[str]) -> None:
     run: List[tuple] = []  # (is_link, markdown)
 
@@ -373,7 +375,7 @@ def _blocks(node: Node, allowed, out: List[str]) -> None:
         texts = [t for is_link, t in run if not is_link]
         links = [t for is_link, t in run if is_link and t]
         if links and not _norm("".join(texts)):
-            out.append("\n".join("- " + _norm(t) for t in links))
+            out.append(_LinkRun("\n".join("- " + _norm(t) for t in links)))
         else:
             para = _norm(_join(t for _, t in run))
             if para:
@@ -414,13 +416,28 @@ def _blocks(node: Node, allowed, out: List[str]) -> None:
     flush()
 
 
+def _title_sources(blocks: List[str]) -> List[str]:
+    """The trailing links-only blocks as one numbered list under a sources heading (see module doc)."""
+    i = len(blocks)
+    while i and isinstance(blocks[i - 1], _LinkRun):
+        i -= 1
+    body = blocks[:i]
+    # a report without any heading stays without one: structural_check and the quality gate must still see that
+    if i == len(blocks) or not any(_HEADING_LINE.match(b) for b in body):
+        return blocks
+    links = "\n".join(blocks[i:]).split("\n")
+    if not any(_SOURCES_HEADING.match(b) for b in body):
+        body.append("## 참고 출처 (Sources)")
+    return body + ["\n".join("%d. %s" % (n, t[2:]) for n, t in enumerate(links, 1))]
+
+
 def to_markdown(report_root: Optional[Node], allowed) -> str:
     """Report body -> GFM Markdown (rules in the module doc). Fail closed on empty `allowed`."""
     if report_root is None or not allowed or report_root.id not in allowed:
         return ""
     out: List[str] = []
     _blocks(Node(id=report_root.id, ct="Group", children=[report_root]), allowed, out)
-    return "\n\n".join(b for b in out if b.strip())
+    return "\n\n".join(_title_sources([b for b in out if b.strip()]))
 
 
 # -- stats and check ---------------------------------------------------------

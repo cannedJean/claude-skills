@@ -11,8 +11,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 from uitree import FakeTree, Node  # noqa: E402
+import deep_research as dr  # noqa: E402
 import locators  # noqa: E402
 import privacy  # noqa: E402
+import relay_step  # noqa: E402
 import report_md  # noqa: E402
 
 BUNDLED = Path(HERE).parent / "locators.json"
@@ -89,9 +91,9 @@ class FixtureConversionTests(unittest.TestCase):
         self.assertTrue(self.md.startswith("# SQL 표준 주요 버전 역사 (SQL-86 ~ SQL:2011)\n"), self.md[:80])
 
     def test_stats(self):
-        # 4 headings in the report body (H1 + 3 H2). The "7" measured in spec §23.3 came from the
+        # 4 headings in the report body (H1 + 3 H2) plus the added sources heading. The "7" measured in spec §23.3 came from the
         # prototype run over the whole main region, which also counted chat-turn headings.
-        self.assertEqual(self.stats["headings"], 4)
+        self.assertEqual(self.stats["headings"], 5)
         self.assertEqual(self.stats["tables"], 1)
         self.assertGreaterEqual(self.stats["links"], 30)
         self.assertEqual(self.stats["links"], 33)
@@ -101,7 +103,8 @@ class FixtureConversionTests(unittest.TestCase):
     def test_headings_levels(self):
         heads = [l for l in self.md.split("\n") if l.startswith("#")]
         self.assertEqual(heads, ["# SQL 표준 주요 버전 역사 (SQL-86 ~ SQL:2011)", "## 버전별 공개 연도 및 대표적인 변화",
-                                 "## 버전 변천에서 주목할 세 가지 맥락", "## 주요 공개 출처"])
+                                 "## 버전 변천에서 주목할 세 가지 맥락", "## 주요 공개 출처",
+                                 "## 참고 출처 (Sources)"])
 
     def test_table_shape(self):
         tables = _tables(self.md)
@@ -143,10 +146,16 @@ class FixtureConversionTests(unittest.TestCase):
         self.assertEqual(len(items), 3)
         self.assertTrue(items[0].startswith("- 정부 표준 및 표준 기구 공식 기록: 미국 NIST FIPS PUB 127-1 (SQL-86/89"))
 
-    def test_source_links_are_list_items(self):
-        links = [l for l in self.md.split("\n") if l.startswith("- [")]
+    def test_source_links_are_a_numbered_list_under_their_heading(self):
+        body, sources = self.md.split("\n\n## 참고 출처 (Sources)\n\n")
+        self.assertTrue(body.split("\n")[-1].startswith("- 공개 연혁 요약 자료"))
+        links = re.findall(r"^\d+\. \[", sources, re.M)
         self.assertEqual(len(links), 33)
-        self.assertIn("- [en.wikipedia.org SQL - Wikipedia](https://en.wikipedia.org/wiki/SQL)", links)
+        self.assertIn("\n2. [en.wikipedia.org SQL - Wikipedia](https://en.wikipedia.org/wiki/SQL)\n", sources)
+        # the relay and deep_research.py both count these numbered entries
+        self.assertEqual(relay_step.count_sources(self.md), 33)
+        self.assertEqual(dr.enforce_report_quality_gate(self.md)["sources_count"], 33)
+        self.assertNotIn("NO_SOURCES", dr.compute_report_warnings(self.md, 33, {}, Path(HERE)))
         self.assertNotIn("새 창에서 열기", self.md)
 
     def test_no_chat_turns(self):
@@ -164,7 +173,7 @@ class FixtureConversionTests(unittest.TestCase):
         # n329's href was redacted by scrub: it stays as plain text, never as [text](...)
         self.assertNotIn("<redacted", self.md)
         self.assertEqual(len(re.findall(r"\]\((?!https?://)", self.md)), 0)
-        self.assertIn("\n- researchgate.net Fred Zemke PhD Software Engineer at Oracle Corporation\n", self.md)
+        self.assertIn("\n33. researchgate.net Fred Zemke PhD Software Engineer at Oracle Corporation\n", self.md)
 
     def test_structural_check_clean(self):
         self.assertEqual(report_md.structural_check(self.md, self.stats), [])
@@ -355,11 +364,37 @@ class RenderRuleTests(unittest.TestCase):
                               _n("c", "Text", "뒤"))
             self.assertEqual(md, "앞\n\n안\n\n뒤", role)
 
-    def test_space_before_punctuation_collapsed_at_run_joins(self):
+    def test_space_before_inline_code_is_kept(self):
+        md = self._render(_n("a", "Text", "메인 "), _n("b", "Text", ".db"), _n("c", "Text", " 파일 복사로 "),
+                          _n("d", "Text", " .db"), _n("e", "Text", "만"))
+        self.assertEqual(md, "메인 .db 파일 복사로 .db만")
+
+    def _link(self, i):
+        return _n(i, "Hyperlink", i, value="https://example.org/" + i)
+
+    def test_trailing_source_links_get_a_heading(self):
+        item = _n("li", "ListItem", role="listitem", children=[_n("lit", "Text", "항목")])
+        md = self._render(_n("h", "Text", "제목", role="heading", heading=1), _n("ul", "List", children=[item]),
+                          _n("g", "Group", children=[self._link("a"), self._link("b")]))
+        self.assertEqual(md, "# 제목\n\n- 항목\n\n## 참고 출처 (Sources)\n\n"
+                             "1. [a](https://example.org/a)\n2. [b](https://example.org/b)")
+
+    def test_an_existing_sources_heading_is_not_repeated(self):
+        for title in ("참고 출처 (Sources)", "5. 참고 출처", "Sources"):
+            md = self._render(_n("h", "Text", title, role="heading", heading=2), self._link("a"))
+            self.assertEqual(md, "## %s\n\n1. [a](https://example.org/a)" % title)
+
+    def test_link_lists_inside_the_body_get_no_heading(self):
+        md = self._render(_n("h", "Text", "제목", role="heading", heading=1), self._link("a"),
+                          _n("h2", "Text", "다음", role="heading", heading=2),
+                          _n("ul", "List", children=[_n("li", "ListItem", children=[self._link("b")])]))
+        self.assertEqual(md, "# 제목\n\n- [a](https://example.org/a)\n\n## 다음\n\n- [b](https://example.org/b)")
+
+    def test_spaces_before_punctuation_stay_as_the_runs_carry_them(self):
         md = self._render(_n("a", "Text", "참조 무결성, "), _n("b", "Text", "CHECK"), _n("c", "Text", " "),
                           _n("d", "Text", ", DEFAULT"), _n("e", "Text", " 절 "), _n("f", "Text", ")"),
                           _n("g", "Text", "이다 "), _n("h", "Text", "."))
-        self.assertEqual(md, "참조 무결성, CHECK, DEFAULT 절)이다.")
+        self.assertEqual(md, "참조 무결성, CHECK , DEFAULT 절 )이다 .")
 
     def test_space_inside_a_single_run_kept(self):
         self.assertEqual(self._render(_n("a", "Text", "a , b")), "a , b")
