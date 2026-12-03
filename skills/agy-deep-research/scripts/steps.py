@@ -43,7 +43,7 @@ Rules (spec section 11, Task 8 rulings):
   one snapshot, render_stall_s passed since the wait began, no new card was seen, stop_response is absent with its
   positive anchor (never while Gemini writes), the reply is not rendered (no model-response turn after the newest
   user-query turn, or the newest one has no named allowed descendant), the job's return link is visible now, and the
-  card wait still has room for a whole recovery (_recovery_budget_s; the relay deadline never kills a reload). False ->
+  card wait still has room for a whole recovery (recovery_budget_s; the relay deadline never kills a reload). False ->
   no second recovery (PLAN_TIMEOUT at the end); CONVERSATION_MISMATCH / UNEXPECTED_SURFACE propagate. After ANY
   attempt (also a failed one, also with the same document id) the poll is re-bound and new cards are found by POSITION
   (start-holding turns at plan-control index >= the plan-control count before the send), since node ids may have
@@ -988,7 +988,7 @@ def _reply_unrendered(ctx: LocatorContext) -> bool:
     return not any(n.id != newest.id and n.id in ctx.allowed and _norm(n.name) for n, _ in newest.walk())
 
 
-def _recovery_budget_s(cfg: StepConfig) -> float:
+def recovery_budget_s(cfg: StepConfig) -> float:
     """Worst-case wall time of one recovery: the sidebar opened for the return link (by the caller and once more by
     recover_conversation), two menu waits, the reload and the re-bind, the return link retry, the countdown watch (and
     its final read)."""
@@ -1028,7 +1028,7 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optiona
         def stalled(ctx) -> bool:
             return _absent(ctx, "stop_response", "prompt_input") is True and _reply_unrendered(ctx)
 
-        if (recoveries or now - start < cfg.render_stall_s or deadline - now < _recovery_budget_s(cfg)
+        if (recoveries or now - start < cfg.render_stall_s or deadline - now < recovery_budget_s(cfg)
                 or not stalled(c)):
             return
         opened = False
@@ -1614,40 +1614,47 @@ def _reload_and_return(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     if not reload_:
         _close_app_menu(tree, locs)
         return False
-    _act(tree, reload_[0], ("invoke", "default_action"), "app_menu_reload")
+    # from here on a failed read or act is "not yet" (the page and its elements are being replaced): giving up now would
+    # leave the app on the new-chat page
+    _try_act(tree, reload_[0], ("invoke", "default_action"), "app_menu_reload")
+
+    def page():
+        try:
+            return _conversation_snapshot(tree)
+        except BackendError:
+            return None
 
     def fresh():
-        snap = _conversation_snapshot(tree)
+        snap = page()
         return snap if snap is not None and snap.value == FRESH_URL else None
 
     if _wait_for(cfg, cfg.bind_timeout_s, fresh) is None:
         return False
-    opened = False
+    opened = tried = False
 
-    def link():
-        nonlocal opened
-        snap = fresh()
+    def go_back():
+        nonlocal opened, tried
+        snap = page()
         if snap is None:
-            return None
+            return False
+        if snap.value != FRESH_URL:
+            return tried   # an Invoke that reported an error did land: `rebound` checks where it went
         found = _return_links(snap, url)
         if found:
-            return found[0]
+            tried = True
+            return _try_act(tree, found[0], ("invoke",), "return_link")
         if not opened:   # the toggle may render later than the fresh page itself
             side = _try(LocatorContext(tree, snap, locs, privacy.allowed_ids(snap)), "sidebar_open")
-            if side:
-                _act(tree, side[0], SIDEBAR_OPEN_PREFS, "sidebar_open")
-                opened = True
-        return None
+            opened = bool(side) and _try_act(tree, side[0], SIDEBAR_OPEN_PREFS, "sidebar_open")
+        return False
 
-    target = _wait_for(cfg, RETURN_LINK_WAIT_S, link)
-    if target is None:
+    if not _wait_for(cfg, RETURN_LINK_WAIT_S, go_back):
         if opened:
             _close_sidebar(tree, locs)
         return False
-    _act(tree, target, ("invoke",), "return_link")
 
     def rebound():
-        snap = _conversation_snapshot(tree)
+        snap = page()
         if snap is None or snap.value == FRESH_URL:
             return None
         if snap.value != url:
@@ -1676,16 +1683,30 @@ def _reload_and_return(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     return True
 
 
+def _running_countdown(ctx: LocatorContext) -> Optional[Tuple[str, Node]]:
+    """(turn id, its 취소) of the plan countdown that runs now: the newest plan-control turn, its plan_start enabled, and
+    nothing showing a started research (a research signal, a user turn after the card). Any other 취소 may belong to
+    the running research and is never clicked."""
+    controls = _control_turns(ctx)
+    if not controls:
+        return None
+    card = controls[-1]
+    starts, cancel = _find_in(card, ctx, "plan_start"), _find_in(card, ctx, "plan_cancel_countdown")
+    if not cancel or len(starts) != 1 or not starts[0].enabled:
+        return None
+    if _user_query_after(ctx, card) or _signals(ctx).started:
+        return None
+    return card.id, cancel[0]
+
+
 def _cancel_newest_countdown(poll: _Poll, tree) -> dict:
     """Best effort: invoke the newest visible countdown cancel (never stop_response: after a re-entry a running
     response is the research itself). -> {"cancel_invoked", "error"}; never raises."""
     attempt = {"cancel_invoked": False, "error": None}
     try:
-        ctx = poll.snap()
-        running = [t for t in _turns(ctx) if _cancel_visible(ctx, t.id)]
+        running = _running_countdown(poll.snap())
         if running:
-            attempt["cancel_invoked"] = _try_act(tree, _find_in(running[-1], ctx, "plan_cancel_countdown")[0],
-                                                 ("invoke",), "plan_cancel_countdown")
+            attempt["cancel_invoked"] = _try_act(tree, running[1], ("invoke",), "plan_cancel_countdown")
     except (StepError, LocatorMiss) + BackendError as again:
         attempt["error"] = again.code if isinstance(again, StepError) else type(again).__name__
     return attempt
@@ -1693,21 +1714,28 @@ def _cancel_newest_countdown(poll: _Poll, tree) -> dict:
 
 def _countdowns_cancelled(tree, locs: dict, cfg: StepConfig, back: Node, url: str) -> bool:
     """Right after the re-entry (spec 20-8): watch the re-bound document (exact URL, _Poll) for cancel_verify_s,
-    whether or not a countdown was seen first. The newest countdown that shows up is cancelled at once (each card
-    once); True only when no `취소` (_cancel_visible) is left in any card at the end. Never invokes plan_start."""
+    whether or not a countdown was seen first. A running plan countdown (_running_countdown: never a research's own
+    `취소`) is cancelled at once (each card once); True only when none runs at the end. Never invokes plan_start. A
+    failed read is retried."""
     poll = _Poll(tree, locs, cfg, back.id, url)
     cancelled = set()
+
+    def read():
+        try:
+            return poll.snap()
+        except BackendError:
+            return None
+
     deadline = cfg.clock() + cfg.cancel_verify_s
     while True:
-        ctx = poll.snap()
-        running = [t for t in _turns(ctx) if _cancel_visible(ctx, t.id)]
-        newest = running[-1] if running else None   # an older card's button is never the one running
-        if newest is not None and newest.id not in cancelled:
-            cancelled.add(newest.id)
-            _try_act(tree, _find_in(newest, ctx, "plan_cancel_countdown")[0], ("invoke",), "plan_cancel_countdown")
+        ctx = read()
+        running = _running_countdown(ctx) if ctx is not None else None
+        if running and running[0] not in cancelled:
+            cancelled.add(running[0])
+            _try_act(tree, running[1], ("invoke",), "plan_cancel_countdown")
         if cfg.clock() >= deadline:
-            final = poll.snap()
-            return not any(_cancel_visible(final, t.id) for t in _turns(final))
+            final = _wait_for(cfg, cfg.cancel_verify_s, read)
+            return final is not None and _running_countdown(final) is None
         cfg.sleep(poll.interval())
 
 

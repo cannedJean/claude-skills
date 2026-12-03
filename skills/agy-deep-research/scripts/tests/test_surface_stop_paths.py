@@ -76,7 +76,7 @@ class RecoverySurfaceTests(unittest.TestCase):
     def test_c_surface_after_the_reentry_still_cancels_the_countdown_and_closes_the_sidebar(self):
         from test_driver_research import Clock, TimelineTree, rcfg, recovery_spec
         clock = Clock()
-        spec = with_crash(recovery_spec(countdown=True), "back_countdown", "r10")
+        spec = with_crash(recovery_spec(countdown=True), "back_countdown", "card")
         tree = TimelineTree(spec, clock)
         with self.assertRaises(steps.StepError) as cm:
             steps.recover_conversation(tree, locs(), rcfg(clock), BOUND)

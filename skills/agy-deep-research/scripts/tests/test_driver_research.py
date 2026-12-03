@@ -157,6 +157,8 @@ def recovery_spec(stuck="r06", back="r10", links_after_s=0, back_url=BOUND, coun
         add_state(spec, "back_other", back, value=back_url)
         target = "back_other"
     if countdown:
+        back = "card"   # a countdown runs only before the research started
+
         def with_countdown(st):
             find(st, "c1_bar")["children"].append(
                 {"id": "plan1_cancel", "ct": "Button", "name": "취소", "patterns": ["invoke"]})
@@ -732,8 +734,7 @@ class RecoverTests(unittest.TestCase):
 
     def test_a_countdown_rendered_after_the_reentry_is_cancelled_and_verified(self):
         spec = recovery_spec(countdown=True)
-        add_state(spec, "back_quiet", "r10")     # the re-entered page shows no countdown yet ...
-        spec["states"]["back_quiet"]["documents"] = copy.deepcopy(spec["states"]["r10"]["documents"])
+        add_state(spec, "back_quiet", "card")     # the re-entered page shows no countdown yet ...
         for t in spec["transitions"]:
             if t["from"] == "fresh_links":
                 t["to"] = "back_quiet"
