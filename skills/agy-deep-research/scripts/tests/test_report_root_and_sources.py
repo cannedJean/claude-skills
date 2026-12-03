@@ -70,7 +70,11 @@ class SourcesCountOfReportMdTests(unittest.TestCase):
         legacy = "# T\n\n## 참고 출처 (Sources)\n1. [a](https://example.org/a)\n2. [b](https://example.org/b)\n"
         self.assertEqual(relay_step.count_sources(legacy), 2)
         self.assertEqual(relay_step.count_sources("# T\n\n본문만 있습니다.\n"), 0)
-        for text in (md, legacy):
+        bulleted = ("# T\n\n본문 [x](https://example.org/x)\n\n## 참고 출처 (Sources)\n\n"
+                    "- [a](https://example.org/a)\n- [b](https://example.org/b)\n")
+        self.assertEqual(relay_step.count_sources(bulleted), 2)
+        self.assertEqual(relay_step.count_sources("# T\n\n## 참고 출처 (Sources)\n\n없음\n"), 0)
+        for text in (md, legacy, bulleted):
             self.assertEqual(relay_step.count_sources(text), dr.enforce_report_quality_gate(
                 text + "\n" + "x" * dr.REPORT_MIN_CHARS)["sources_count"])
 

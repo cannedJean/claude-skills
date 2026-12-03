@@ -51,6 +51,7 @@ if _HERE not in sys.path:  # `python -I` (the venv re-run) does not put the scri
 import gemini_host  # noqa: E402  (stdlib only on import; every Win32 call sits behind HostOS)
 import locators  # noqa: E402
 import privacy  # noqa: E402
+import relay_step  # noqa: E402  (stdlib only on import; its count_sources is shared)
 import steps  # noqa: E402
 import uitree  # noqa: E402
 import fg_tracer  # noqa: E402  (stdlib only on import; Win32FgOS loads ctypes on first use, refused in the sandbox)
@@ -1003,9 +1004,8 @@ def enforce_report_quality_gate(markdown: str) -> dict:
             code="REPORT_STRUCTURE_INVALID",
             report_chars=chars,
         )
-    sources_match = re.search(r"^## 참고 출처 \(Sources\)\s*$(.*)", clean, re.M | re.S)
-    sources_count = len(re.findall(r"^\d+\. \[", sources_match.group(1), re.M)) if sources_match else len(re.findall(r"\[[^\]]+\]\(https?://[^)]+\)", clean))
-    return {"report_chars": chars, "has_heading": has_heading, "sources_count": sources_count}
+    return {"report_chars": chars, "has_heading": has_heading,
+            "sources_count": relay_step.count_sources(clean)}
 
 
 def compute_report_warnings(markdown: str, sources_count: int, job: dict, job_dir: Path) -> list[str]:
