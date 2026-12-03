@@ -60,3 +60,11 @@ Update after the user-approved second reload (0 sends): the reply to the second 
 - So: sends 1–3 failed on Gemini's side (errors / capacity on Neon 높음); the pipeline up to the plan works with Hydrogen; and the hidden window does not render the plan reply without a reload in 3 of 4 sends even with all four switches.
 - **Next decision (user):** add a plan-step recovery — when the newest reply turn stays empty (no children, no stop_response) for a bound time, do one §11-12 reload + re-entry (only if the return link is visible), then read the card; a reloaded card has no countdown, so the plan is extracted and reviewed as usual. Then a new live budget for the full reviewed run (plan → edit → approve → collect), preferably with Hydrogen while Neon reports capacity errors.
 - Budget totals: plan sends 4/4 used; edit 0/1; research 0/2.
+
+## 8. Full-cycle attempt (2026-12-03, user added 1 plan send)
+
+- New: plan/edit card waits recover once when the hidden window does not render the reply (0d7137f, review round 5fbf588): after `render_stall_s` (90 s) with an empty reply turn, no stop button and the return link visible, one §11-12 reload; a reloaded card (no countdown) is verified and accepted as cancel `"reloaded"`, never the plan_edit fallback; new cards are found by position after any reload attempt.
+- Live (job g4-cycle, Hydrogen 높음, fresh launch): the recovery fired at 90 s and worked; the reloaded reply was Gemini's error → GEMINI_ERROR_RESPONSE after 143 s (12 min before). The cycle could not continue (no plan card).
+- Gemini replies over all 5 plan sends: error, error, capacity, plan card (Hydrogen), error. The driver side now handles every observed case fast and fails closed; what blocks the full cycle is Gemini answering Deep Research plan requests from this account/profile with errors.
+- Suggested next step: the user tries one Deep Research request by hand in the visible Gemini app with the dedicated profile's account (or checks that account's Deep Research availability); when it works there, a new budget (plan 1–2, edit 1, research 1) for the full cycle.
+- Budget totals: plan sends 5/5 used; edit 0/1; research 0/2.
