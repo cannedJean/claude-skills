@@ -503,7 +503,8 @@ def _add_model_options(parser: argparse.ArgumentParser) -> None:
         "--agy-model",
         dest="agy_model",
         default=None,
-        help="Antigravity model slug (default: 'flash 3.8'; aliases: flash, flash 3.8, pro, custom slug)",
+        help="Antigravity model slug (default: 'flash 3.8', an alias of gemini-4-hydrogen-<effort>; aliases: flash, "
+             "flash 3.8, pro, custom slug)",
     )
     parser.add_argument(
         "--agy-effort",

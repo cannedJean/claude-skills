@@ -60,7 +60,7 @@ Inside a plan step the plan-card wait gets what the deadline leaves after the ot
 
 | Option | Controls | Default |
 |---|---|---|
-| `--agy-model` | agy model that operates the relay (`agy_task.py --model`) | `flash 3.8` |
+| `--agy-model` | agy model that operates the relay (`agy_task.py --model`) | `flash 3.8` (an alias: `gemini-4-hydrogen-<effort>`) |
 | `--agy-effort` | agy reasoning effort: `low`, `medium`, `high` | `high` |
 | `--gemini-model` | Gemini mode that does the research, with thinking level | `Pro`, `high` |
 
@@ -80,7 +80,7 @@ The driver matches the menu items the app shows at run time (`model_aliases` in 
 
 | Setting | Canonical | Aliases |
 |---|---|---|
-| agy model | `flash 3.8` (agy slug `gemini-3.8-flash`) | `flash`, `flash 3.8`, `flash-3.8`, `flash3.8`, `3.8 flash`, `3.8-flash`, `플래시` |
+| agy model | `flash 3.8` (agy slug `gemini-4-hydrogen-<effort>`) | `flash`, `flash 3.8`, `flash-3.8`, `flash3.8`, `3.8 flash`, `3.8-flash`, `플래시` |
 | agy model | `pro` | `pro`, `pro 3.8`, `pro-3.8`, `pro3.8`, `3.8 pro`, `프로` |
 | agy effort | `high` / `medium` / `low` | `높음`, `h`, `최대`, `hi` / `중간`, `보통`, `m`, `med`, `mid` / `낮음`, `l`, `lo` |
 | Gemini model | `Pro` / `high` | `pro`, `3.8 pro`, `pro 3.8`, `high`, `높음`, `pro high`, `pro-high`, `pro (높음)`, `프로`, `advanced` |

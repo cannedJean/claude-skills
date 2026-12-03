@@ -69,7 +69,7 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 | `WORKER_DIED` | The worker exited without a result | Collect later |
 | `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker | `status`, then collect later |
 | `NO_RELAY_RESULT` | agy produced no result (`agy_rc`) | `preflight` (agy signed in?), repeat once |
-| `--effort is not supported for model` from agy | A raw friendly model name reached `agy.exe` | Pass the model through `deep_research.py`, or use the slug `gemini-3.8-flash` |
+| `--effort is not supported for model` from agy | A raw friendly model name reached `agy.exe` | Pass the model through `deep_research.py`, or use a slug `agy models` lists, such as `gemini-4-hydrogen-high` |
 
 ## Host and instance
 
