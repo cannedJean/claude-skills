@@ -1420,6 +1420,34 @@ class DeepResearchRelayDirConfinement(unittest.TestCase):
             "TargetFile": "relay/notes.txt", "CodeContent": "x"}}}, str(self.root))
         self.assertEqual(dec, "ask")
 
+    def test_deep_research_denies_every_tool_it_does_not_know(self):
+        # `ask` becomes allow under --dangerously-skip-permissions: the hook is the only barrier
+        for tool in ("read_url_content", "search_web", "generate_image", "invoke_subagent", "some_new_tool", ""):
+            with self.subTest(tool=tool):
+                dec, _r, _h, rule = self.hook.decide({"toolCall": {"name": tool, "args": {"Url": "https://x.example"}}},
+                                                     str(self.root), mode="deep-research", dr_dir=str(self.dr_dir))
+                self.assertEqual((dec, rule), ("deny", "tool"))
+                dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": tool, "args": {"Url": "https://x.example"}}},
+                                                      str(self.root))
+                self.assertEqual(dec, "ask")   # the default mode is unchanged
+        for tool, args in (("read_file", {"path": "prompt.md"}), ("write_file", {"path": "notes.txt", "content": "x"}),
+                           ("finish", {"output": "done"}), ("manage_task", {"Action": "status"})):   # seen in live runs
+            with self.subTest(tool=tool):
+                dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": tool, "args": args}}, str(self.root),
+                                                      mode="deep-research", dr_dir=str(self.dr_dir))
+                self.assertEqual(dec, "ask")
+
+    def test_relay_path_problem_is_the_hooks_own_rule(self):
+        ok = ("C:/Users/kim/jobs/a", "C:/Users/kim min/j", "C:/Users/김민수/j", "C:/Users/élodie/j")
+        bad = ["C:/Users/Élodie/j", "C:/Users/Ольга/j", "C:/Users/a　b/j"]
+        bad += ["C:/a%sb/j" % c for c in "'&()!%^$;"]
+        for path in (*ok, *bad):
+            with self.subTest(path=path):
+                cmd = 'python "%s/scripts/relay_step.py" --job "%s/job"' % (path, path)
+                dec, _reason, _rule = self.hook.validate_deep_research_command(cmd, path + "/job", path)
+                self.assertEqual(bool(self.hook.relay_path_problem(path)), path in bad)
+                self.assertEqual(dec, "deny" if path in bad else "ask")
+
     def test_b18_deep_research_frame_names_every_protected_file(self):
         frame = agy_task.DEEP_RESEARCH_FRAME
         for name in ("relay/", "relay/request.json", "prompt.md", "goal.md", "feedback_*.md", "job.json",

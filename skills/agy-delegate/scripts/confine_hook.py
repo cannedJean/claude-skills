@@ -14,6 +14,8 @@ the hook answers with {"decision": ...} on stdout:
         agy would without the hook; an empty or unreadable answer counts as deny, so this hook fails closed).
 
 In deep-research mode (AGY_CONFINE_MODE="deep-research"):
+  - Every tool that is not named here (READ_TOOLS, WRITE_TOOLS, run_command, DR_OTHER_TOOLS) is denied with rule "tool":
+    these runs pass --dangerously-skip-permissions, so "ask" means allow. Question tools are refused with guidance.
   - READ_TOOLS are permitted inside <workdir> and AGY_CONFINE_DR_DIR.
   - Write tools are permitted only inside <workdir>, and caller control files (prompt.md, goal.md, feedback_*.md,
     job.json, and EVERY path under relay/: relay/request.json, relay/result.json, relay/started.json,
@@ -54,6 +56,9 @@ PROTECTED = (".agents", ".agy_task")  # hook config and launcher metadata: reada
 READ_TOOLS = {"view_file", "view_file_outline", "view_code_item", "view_content_chunk", "list_dir", "grep_search",
               "find_by_name", "codebase_search", "search_in_file", "read_file", "read_notebook"}
 VIEW_TOOLS = {"view_file", "view_file_outline", "view_code_item", "view_content_chunk", "read_file"}
+# deep-research mode runs agy with --dangerously-skip-permissions, where `ask` is allow: only tools named here pass
+WRITE_TOOLS = {"write_to_file", "write_file", "replace_file_content", "multi_replace_file_content"}
+DR_OTHER_TOOLS = {"finish", "manage_task"}   # agy's own bookkeeping, seen in live runs
 SHELL_TOOLS = {"run_command", "send_command_input", "read_terminal", "command_status"}
 # file contents and prose, never a path: skipped when scanning arguments (anything else that looks like a path
 # - absolute, rooted, ~, file:, or with a .. segment - is checked whatever its key, e.g. a glob Pattern)
@@ -343,6 +348,19 @@ def _literal_path_ok(tok: str, wanted) -> bool:
     return _lit(tok) in {_lit(w) for w in wanted if w}
 
 
+def _odd_whitespace(text: str) -> list:
+    return sorted({c for c in text if c.isspace() and c not in " \t"})
+
+
+def relay_path_problem(path: str):
+    """Why validate_deep_research_command refuses every command line that names `path` (the job or the skill folder),
+    else None. deep_research.py asks before it starts anything."""
+    bad = _odd_whitespace(path) or sorted(DR_FORBIDDEN_CHARS.intersection(path))
+    if bad:
+        return "forbidden character(s) %r" % "".join(bad)
+    return "a non-ASCII upper-case letter" if _case_lookalike(path) else None
+
+
 def validate_deep_research_command(cmd: str, root: str, dr_dir: str, cwd: str = ""):
     """Deep-research run_command: allowed only in the exact shape INTERP [FLAGS] SCRIPT --job JOB (or --job=JOB).
     Returns (decision, reason, rule)."""
@@ -353,7 +371,7 @@ def validate_deep_research_command(cmd: str, root: str, dr_dir: str, cwd: str = 
     if not isinstance(cmd, str) or not cmd.strip():
         return deny("empty command line")
     raw = cmd.strip(" \t")
-    odd_ws = sorted({c for c in raw if c.isspace() and c not in " \t"})
+    odd_ws = _odd_whitespace(raw)
     if odd_ws or raw != raw.strip():
         return deny("only ASCII space and tab may separate tokens (found %r)" % "".join(odd_ws or raw))
     if _case_lookalike(raw.split(None, 1)[0] if raw.split() else ""):
@@ -475,6 +493,8 @@ def decide(payload: dict, root: str, inlined=frozenset(), mode: str = "default",
                 return "deny", (f"the full text of {rel} is already in your prompt: read it there instead of "
                                 f"opening the file"), hits, "inlined"
 
+    if mode == "deep-research" and name not in READ_TOOLS | WRITE_TOOLS | DR_OTHER_TOOLS:
+        return "deny", f"tool {name} is disabled in deep-research mode", hits, "tool"
     return "ask", "", hits, ""
 
 

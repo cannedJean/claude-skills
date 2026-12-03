@@ -151,7 +151,8 @@ Commands below are relative to this skill's directory (`scripts/agy_task.py`).
     executable/script files, Python artefacts and `python*`/`py*` names in the work dir are read-only.
     Shell chaining and redirection (`&&`, `;`, `|`, `>`, `<`, newlines, `` ` ``, `$()`), the characters
     `'` `^` `%` `!` `(` `)` `$`, and all other commands/scripts are blocked (`rule: "shell"`).
-  - **Browser & MCP tools**: unconditionally denied (`rule: "tool"`).
+  - **Browser & MCP tools, and every tool the hook does not know**: denied (`rule: "tool"`); agy's own `finish` and
+    `manage_task` pass.
 
 ## Why these flags
 
