@@ -570,6 +570,24 @@ class PlanFlowTests(unittest.TestCase):
                 self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
                 self.assertEqual(tree.actions, [])
 
+    def test_server_capacity_reply_is_recognised(self):
+        # live 2026-12-03: the reply turn held only this text (ko measured, en synthetic)
+        for fixture, old, text in (
+                ("plan_flow_ko.json", "요청하신 작업을 처리하는 중에 오류가 발생했습니다. 다시 시도해 주시겠어요?",
+                 "서버 용량이 부족합니다. 나중에 다시 시도해 보세요."),
+                ("plan_flow_en_synthetic.json", "Something went wrong while processing your request.",
+                 "Gemini is at capacity right now. Please try again later.")):
+            with self.subTest(fixture=fixture):
+                spec = load(fixture)
+                spec["state"] = "bound"
+                set_auto(spec, "bound", "error", 2)
+                rename(spec, old, text)
+                tree = AutoTree(spec)
+                with self.assertRaises(steps.StepError) as cm:
+                    steps.wait_plan_and_cancel(tree, locs(), cfg(), BOUND, 0)
+                self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
+                self.assertEqual(tree.actions, [])
+
     def test_safety_phrase_blocks(self):
         spec = load("plan_flow_ko.json")
         spec["state"] = "bound"

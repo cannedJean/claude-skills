@@ -375,6 +375,7 @@ Claude Code
 - **연구 대기 기본값(2026-12-02 post-docs)**: approve·collect·auto의 기본 `--timeout`은 4200초(70분, Argon도 같음). 측정된 연구(약 19분)의 2배 이상이고 `stall_s`(3600초)보다 커서 정지 복구 1회가 일어날 수 있다. 릴레이 마감(timeout+180, auto는 timeout+420)에 agy 자체 턴 약 10분을 더해도 `agy_task.py`의 가장 짧은 deep-research print timeout(effort low 90분; medium 135, high 180)을 넘지 않는 가장 큰 반올림 값이다. `stall_s`는 3600초 그대로이며 timeout이 그보다 클 때만 복구가 일어난다.
 - **작성기 메뉴 버튼 패턴(2026-12-02, 해결)**: `tools`·`mode_button` 로케이터가 `invoke`를 요구해 라이브에서 `UI_LOCATOR_MISS`가 났다. 측정한 패턴(§24.1)에 맞춰 `expand`를 요구하고, `more_tools`는 패턴 요구를 뺐다. 테스트 픽스처의 두 버튼은 측정 패턴 집합으로 맞췄다.
 - **일반 오류 응답(2026-12-02, 해결)**: 계획 요청에 대한 답변 턴이 "죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요." 텍스트와 턴 액션 버튼만 담았는데, `error_phrases`에 없어 `GEMINI_ERROR_RESPONSE` 대신 `PLAN_TIMEOUT`까지 갔다. ko 접두 문구 "죄송합니다. 문제가 발생했습니다"(측정)와 en 대응 "Sorry, something went wrong"(합성, 미측정)을 추가했다. 계획·조사 대기와 승인 확인이 같은 목록을 쓴다.
+- **서버 용량 응답(2026-12-03, 해결)**: 계획 요청의 답변 턴이 "서버 용량이 부족합니다. 나중에 다시 시도해 보세요." 텍스트만 담았는데 `error_phrases`에 없어 `PLAN_TIMEOUT`(710 s)까지 갔다. ko "서버 용량이 부족합니다"(측정)와 en "at capacity"(합성, 미측정)를 추가했다. 프롬프트 문제가 아니라 나중에 재시도할 사안이다.
 - **바인딩 대기(2026-12-02, 해결)**: 실행 직후 대화 문서 0개를 한 번 읽고 `CONVERSATION_MISMATCH {found: 0}`로 끝내던 것을, 정확히 1개가 될 때까지 `bind_timeout_s`(60초) 동안 기다리게 했다. `doctor`는 자기가 띄운 인스턴스에서 같은 시간, 재사용·`--no-start`에서는 5초 기다린다.
 - §7: `collect`가 job 종료 때 인스턴스를 닫는 동작과 `--keep-app`은 없다. 인스턴스는 `app close`로만 닫힌다(`doctor`는 자기가 띄운 것만 닫는다).
 - §7: job 단계의 `ensure`는 로그인 여부를 확인하지 않는다(`NOT_SIGNED_IN`은 `signin`만 낸다). 로그아웃 상태는 로케이터 실패 등으로 나타난다.
