@@ -15,7 +15,7 @@ def model(name, effort=None):
 
 class ModelAliases(unittest.TestCase):
     def test_flash_aliases_name_the_hydrogen_model_of_the_effort(self):
-        for alias in ("flash", "flash 3.8", "Flash-3.8", "3.8 flash", "gemini 3.8 flash"):
+        for alias in ("flash", "flash 3.8", "Flash-3.8", "3.8 flash", "gemini 3.8 flash", "gemini-3.8-flash"):
             for effort, want in ((None, "high"), ("low", "low"), ("medium", "medium"), ("high", "high")):
                 with self.subTest(alias=alias, effort=effort):
                     self.assertEqual(model(alias, effort), "gemini-4-hydrogen-" + want)

@@ -826,13 +826,15 @@ def clear_output(req, relay_dir, seq):
 
 
 def count_sources(markdown):
-    """Numbered entries under the `## 참고 출처 (Sources)` heading; without any, the http(s) links after it (Gemini's
-    own list items render as `- `); without the heading, the links of the whole report. deep_research.py's
-    enforce_report_quality_gate counts with this function too."""
+    """Numbered entries under the `## 참고 출처 (Sources)` heading; without any, the http(s) links up to the next
+    `## ` heading (Gemini's own list items render as `- `); without the heading, the links of the whole
+    report. deep_research.py's enforce_report_quality_gate counts with this function too."""
     clean = (markdown or "").strip()
     m = re.search(r"^## 참고 출처 \(Sources\)\s*$(.*)", clean, re.M | re.S)
     part = m.group(1) if m else clean
     numbered = len(re.findall(r"^\d+\. \[", part, re.M)) if m else 0
+    if m:
+        part = re.split(r"^## ", part, maxsplit=1, flags=re.M)[0]
     return numbered or len(re.findall(r"\[[^\]]+\]\(https?://[^)]+\)", part))
 
 

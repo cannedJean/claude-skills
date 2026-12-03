@@ -197,19 +197,24 @@ def uses_store_python(exe: str) -> bool:
     return any(STORE_PYTHON_RE.search(t) for t in texts)
 
 
+PYTHON_ON_PATH_HINT = ("make the `python` found first on PATH a python.org or Anaconda one (if one is there behind the "
+                       "Microsoft Store's, turning off the Store's `python` app execution alias is enough), then "
+                       "repeat; agy was not started")
+
+
 def relay_python() -> str:
     """The interpreter agy is told to run relay_step.py with (deep_research.py calls this too, so both texts agy gets
     agree): the bare name `python`, or, when that is a Store Python or nothing, the literal sys.executable, the only
-    path confine_hook.py accepts. ValueError when the hook would refuse that path."""
+    path confine_hook.py accepts. ValueError when the hook would refuse that path, or when it would need quotes:
+    PowerShell and `cmd /c` do not run a quoted path, and agy could then fall back to the bare name."""
     exe = sys.executable or ""
     found = shutil.which("python")
     if found and (not uses_store_python(found) or uses_store_python(exe)):   # a Store sys.executable is no better
         return "python"
-    if not exe or any(c in HOOK_FORBIDDEN or (c.isspace() and c != " ") or (ord(c) > 127 and c.lower() != c)
-                      for c in exe):
-        raise ValueError(f"`python` on PATH is missing or a Microsoft Store Python, and the confinement hook cannot "
-                         f"accept the path of the running one: {exe!r}")
-    return f'"{exe}"' if " " in exe else exe   # unquoted where possible: PowerShell does not run a quoted path
+    if not exe or any(c in HOOK_FORBIDDEN or c.isspace() or (ord(c) > 127 and c.lower() != c) for c in exe):
+        raise ValueError(f"`python` on PATH is missing or a Microsoft Store Python, and agy cannot run the relay with "
+                         f"the path of the running one: {exe!r}")
+    return exe
 
 
 def find_agy(explicit=None) -> str:
@@ -459,7 +464,7 @@ def agy_cmd(agy: str, prompt: str, workdir: Path, a, extra=None, stream: bool = 
     effort_val = getattr(a, "effort", None)
     if model_val:
         m_low = str(model_val).lower().strip()
-        if m_low in ("flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash"):
+        if m_low in ("flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash", "gemini-3.8-flash"):
             model_val = f"gemini-4-hydrogen-{effort_val or 'high'}"
         elif m_low in ("pro", "argon", "pro 3.8", "gemini 4 argon", "gemini-4-argon"):
             model_val = "gemini-4-argon"
@@ -615,7 +620,7 @@ def cmd_run(a) -> int:
         try:
             relay_py = relay_python()
         except ValueError as e:
-            die(str(e), 3, code="RELAY_PYTHON_UNUSABLE")
+            die(str(e), 3, code="RELAY_PYTHON_UNUSABLE", hint=PYTHON_ON_PATH_HINT)
 
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     workdir = Path(a.workdir).resolve() if a.workdir else (Path.cwd() / "agy_tasks" / stamp)

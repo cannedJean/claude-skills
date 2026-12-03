@@ -41,6 +41,7 @@ class HelperTests(unittest.TestCase):
         self.assertTrue(dr.is_store_python(STORE_ALIAS, STORE_ALIAS, STORE_BASE))
         self.assertTrue(dr.is_store_python(r"D:\v\Scripts\python.exe", r"D:\v\Scripts\python.exe", STORE_BASE))
         self.assertTrue(dr.is_store_python("c:/program files/windowsapps/x/python.exe"))
+        self.assertTrue(dr.is_store_python("home = " + os.path.dirname(STORE_ALIAS) + "\nversion = 3.12.10\n"))
 
     def test_other_pythons_are_fine(self):
         for p in (r"C:\Python312\python.exe", r"D:\anaconda3\python.exe", r"D:\MyWindowsApps\python.exe", "", None):
@@ -83,9 +84,48 @@ class CommandTests(CliHarness):
                 res = json.loads(out.getvalue())
                 self.assertEqual((cm.exception.code, res["exit_code"], res["code"]), (3, 3, "STORE_PYTHON_UNSUPPORTED"))
                 self.assertIn("python.org", res["hint"])
+                self.assertIn("first on PATH", res["hint"])
+                self.assertNotIn("full path", res["hint"])
         self.runner.assert_not_called()
         self.assertEqual(list(self.jobs.iterdir()), [])
         self.assertFalse((self.tmp / "target").exists())
+
+    def make_store_venv(self):
+        self.make_venv()
+        self.assertTrue(dr.uia_check()["ok"])
+        (self.venv / "pyvenv.cfg").write_text("home = " + STORE_BASE + "\n", encoding="utf-8")
+
+    def assert_delete_hint(self, res):
+        self.assertIn("delete", res["hint"])
+        self.assertIn(str(self.venv), res["hint"])
+        self.assertIn("setup --with-venv", res["hint"])
+
+    def test_a_driver_venv_made_from_a_store_python_is_not_ok(self):
+        self.make_store_venv()
+        rc, res, _, _ = self.run_store(["preflight"], store=False)
+        self.assertEqual(rc, 4)
+        self.assertIn("UIA_UNAVAILABLE", res["codes"])
+        self.assertFalse(res["checks"]["uia"]["ok"])
+        self.assert_delete_hint(res["checks"]["uia"])
+        self.assertTrue(any("delete" in w for w in res["warnings"]))
+        out = io.StringIO()   # a job step
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            dr.driver_python()
+        res = json.loads(out.getvalue())
+        self.assertEqual((cm.exception.code, res["code"]), (3, "UIA_UNAVAILABLE"))
+        self.assert_delete_hint(res)
+
+    def test_doctor_and_signin_do_not_rerun_in_such_a_venv(self):
+        self.make_store_venv()
+        for cmd in ("doctor", "signin"):
+            with self.subTest(cmd=cmd), mock.patch.object(dr.gemini_host, "refuse_in_sandbox"), \
+                    mock.patch.object(dr, "comtypes_pinned", return_value=False), \
+                    mock.patch.object(dr, "default_cli_parts", side_effect=AssertionError("parts used")):
+                rc, res, _, _ = self.run_cli([cmd], runner=self.runner)
+                self.assertEqual((rc, res["code"]), (3, "UIA_UNAVAILABLE"))
+                self.assert_delete_hint(res)
+        self.runner.assert_not_called()
 
     def test_read_only_commands_still_work(self):
         rc, _, _, _ = self.run_store(["compose-prompt", "--objective", "x"])
@@ -146,8 +186,6 @@ class RelayInterpreterTests(unittest.TestCase):
         for on_path in (STORE_ALIAS, None):
             with self.subTest(on_path=on_path):
                 self.check(r"D:\anaconda3\python.exe", on_path, r"D:\anaconda3\python.exe")
-                self.check(r"D:\Program Files\Python312\python.exe", on_path,
-                           r'"D:\Program Files\Python312\python.exe"')
 
     def test_a_normal_python_on_path_keeps_the_bare_name(self):
         self.check(r"D:\anaconda3\python.exe", r"C:\Python312\python.exe", "python")
@@ -160,7 +198,8 @@ class RelayInterpreterTests(unittest.TestCase):
         self.check(r"D:\anaconda3\python.exe", str(py), r"D:\anaconda3\python.exe")
 
     def test_a_path_the_hook_refuses_stops_before_agy(self):
-        for exe in (r"D:\Program Files (x86)\Python\python.exe", r"D:\a&b\python.exe", r"D:\É\python.exe", ""):
+        # no shell agy may use runs a quoted path as it stands: whitespace is refused like the hook's characters
+        for exe in (r"D:\Program Files\Python312\python.exe", r"D:\Program Files (x86)\Python\python.exe", r"D:\a&b\python.exe", r"D:\É\python.exe", ""):
             with self.subTest(exe=exe), mock.patch.object(sys, "executable", exe), \
                     mock.patch("shutil.which", return_value=STORE_ALIAS):
                 for call in (dr.relay_python,
@@ -170,8 +209,10 @@ class RelayInterpreterTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(out), \
                             contextlib.redirect_stderr(io.StringIO()):
                         call()
-                    self.assertEqual((cm.exception.code, json.loads(out.getvalue())["code"]),
-                                     (3, "RELAY_PYTHON_UNUSABLE"))
+                    res = json.loads(out.getvalue())
+                    self.assertEqual((cm.exception.code, res["code"]), (3, "RELAY_PYTHON_UNUSABLE"))
+                    self.assertIn("first on PATH", res["hint"])
+                    self.assertIn("app execution alias", res["hint"])
         self.assertEqual(list(self.job.iterdir()), [])   # nothing written
 
     def test_job_steps_check_the_relay_interpreter_before_the_job_is_touched(self):

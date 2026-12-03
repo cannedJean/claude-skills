@@ -1178,7 +1178,8 @@ def cmd_preflight(a) -> int:
     checks["uia"] = uia_check()
     if not checks["uia"]["ok"]:
         codes.append("UIA_UNAVAILABLE")
-        warnings.append("UI Automation venv missing or incomplete: run `%s`" % setup_command())
+        warnings.append(checks["uia"].get("hint") or
+                        "UI Automation venv missing or incomplete: run `%s`" % setup_command())
     if plat == "win32":
         checks["app"] = app_install_check()
         if not checks["app"]["ok"]:
@@ -1234,15 +1235,16 @@ def _platform(a) -> str:
     return getattr(a, "_platform", None) or sys.platform
 
 
-STORE_PYTHON_HINT = ("run this skill with a python.org or Anaconda Python instead (its full path in place of `python`); "
-                     "nothing was written or started")
+STORE_PYTHON_HINT = ("make the `python` found first on PATH a python.org or Anaconda one (if one is there behind the "
+                     "Microsoft Store's, turning off the Store's `python` app execution alias is enough), then run the "
+                     "command again with it; nothing was written or started")
 
 
 def is_store_python(*paths) -> bool:
     """Does any of these paths (sys.executable, its real path, sys.base_prefix) belong to a Microsoft Store Python?
     Windows redirects the files such a Python creates under %LOCALAPPDATA% into its package's private folder, so the
     venv, host.json, the profile and the job files would be invisible to every other process."""
-    return any("\\windowsapps\\" in str(p or "").replace("/", "\\").lower() for p in paths)
+    return any(re.search(r"[\\/]WindowsApps(?=[\\/\s]|$)", str(p or ""), re.I) for p in paths)
 
 
 def _store_python(a) -> bool:
@@ -1288,6 +1290,18 @@ def _site_packages(vdir: Path) -> list:
     return [c for c in cands if c.is_dir()]
 
 
+def store_venv_hint(vdir: Path) -> str | None:
+    """What to do about a driver venv made from a Microsoft Store Python (pyvenv.cfg names its home), else None."""
+    try:
+        cfg = (vdir / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not is_store_python(cfg):
+        return None
+    return (f"the driver venv was made from a Microsoft Store Python: delete the folder {vdir} (with the user's consent) "
+            "and run `setup --with-venv` again with a python.org or Anaconda one (setup keeps an existing venv)")
+
+
 def uia_check(vdir: Path | None = None) -> dict:
     """Is the driver venv there with the pinned comtypes installed? A file check only: nothing is executed."""
     vdir = vdir or venv_dir()
@@ -1295,10 +1309,13 @@ def uia_check(vdir: Path | None = None) -> dict:
     py = venv_python(vdir)
     has_pkg = any((sp / "comtypes" / "__init__.py").is_file() and (sp / f"comtypes-{version}.dist-info").is_dir()
                   for sp in _site_packages(vdir))
-    rec = {"ok": py.is_file() and has_pkg, "venv": str(vdir), "python": py.is_file(), "comtypes": has_pkg,
+    hint = store_venv_hint(vdir)
+    rec = {"ok": py.is_file() and has_pkg and not hint, "venv": str(vdir), "python": py.is_file(), "comtypes": has_pkg,
            "pin": COMTYPES_PIN}
     if not rec["ok"]:
         rec.update(code="UIA_UNAVAILABLE", setup_command=setup_command())
+    if hint:
+        rec["hint"] = hint
     return rec
 
 
@@ -1309,10 +1326,11 @@ def driver_python() -> str:
     changed."""
     chk = uia_check()
     if not chk["ok"]:
-        die("the UI Automation driver venv is missing or incomplete; no relay step was started", 3,
+        die("the UI Automation driver venv is missing or unusable; no relay step was started", 3,
             code="UIA_UNAVAILABLE", setup_command=setup_command(),
             checks={"python": chk["python"], "comtypes": chk["comtypes"], "pin": chk["pin"]},
-            hint="with the user's consent run `setup --with-venv`, then repeat the step (nothing was changed)")
+            hint=chk.get("hint") or
+            "with the user's consent run `setup --with-venv`, then repeat the step (nothing was changed)")
     relay_python()   # refuses here too, while the job is untouched
     return os.path.abspath(str(venv_python(Path(chk["venv"]))))
 
@@ -1330,8 +1348,7 @@ def relay_python() -> str:
         return mod.relay_python() if hasattr(mod, "relay_python") else "python"
     except ValueError as exc:
         die(str(exc), 3, code="RELAY_PYTHON_UNUSABLE",
-            hint="put a python.org or Anaconda Python first on PATH, or run this skill with one whose path has none of "
-                 "the characters ' ^ % ! & | < > ( ) ; ` $; no relay step was started")
+            hint=mod.PYTHON_ON_PATH_HINT)
 
 
 def _run_command(argv: list, env: dict | None = None) -> int:
@@ -1559,6 +1576,10 @@ def _uia_reexec(a, required: bool = True) -> int | None:
             raise uia_backend.UiaUnavailable("reexec_loop", detail="the driver venv has no %s" % COMTYPES_PIN)
         return None
     py = venv_python(venv_dir())
+    if store_venv_hint(venv_dir()):   # _fail adds the hint; `app close` goes on without comtypes
+        if required:
+            raise uia_backend.UiaUnavailable("store_venv")
+        return None
     if py.is_file() and not _same_file(Path(sys.executable), py):
         env = gemini_host.clean_env(os.environ)
         env[REEXEC_VAR] = "1"
@@ -1584,6 +1605,8 @@ def _fail(cmd: str, exc: BaseException, **extra) -> int:
         rec["details"] = details
     if code == "UIA_UNAVAILABLE":
         rec["setup_command"] = setup_command()
+        if store_venv_hint(venv_dir()):
+            rec["hint"] = store_venv_hint(venv_dir())
     rec.update(extra)
     log(f"ERROR: {cmd}: {code}")
     _emit(rec)
