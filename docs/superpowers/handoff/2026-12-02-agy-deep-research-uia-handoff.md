@@ -82,3 +82,13 @@ Open questions: is the research dead or just invisible to the hidden client (che
 Update (user, 2026-12-03): the research did stall, and this is a Gemini-side problem that happens now and then. The open question above about the hidden window causing this stall is withdrawn: there is no evidence for it. Our instance is closed; the app folder differs from the baseline only under `logs`.
 
 **State of the full cycle:** plan, review, edit and approve are verified live. **Collect (completion detection, report extraction, provenance) and `auto` are not verified live**: no research has completed on this PC yet. Budget used: plan 1/2, edit 1/1, research 1/1; a rerun needs a new research approval.
+
+## 10. Full cycle completed live (2026-12-03, job g4-full2)
+
+Hydrogen, short ko prompt: plan (countdown cancelled) -> review -> approve through the agy relay -> research (109 websites) -> report after 664 s: 22,088 characters, 53 sources, no warnings, D2, no recovery needed, R6 clean. The driver's `collect` step, run directly on the open conversation, extracted the identical report without any start click. Edit was verified live in g4-full.
+
+Not verified live: `auto`; `collect` through the agy relay; the research wait's stall recovery end to end.
+
+Report rendering defects to fix in `report_md.py`: the source list has no heading; inline citation markers are lost; the space before inline code is dropped ("메인.db").
+
+Still owed (see also section 6): refuse a Microsoft Store Python; default agy relay model; local paths in relay requests; recovery returns True with a live countdown when an earlier report panel is open. Then the whole-branch final review and G5.
