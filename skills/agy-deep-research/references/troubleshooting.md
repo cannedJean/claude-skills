@@ -87,7 +87,7 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 | Symptom | Fix |
 |---|---|
 | `FOREGROUND_INVARIANT_VIOLATED` | The job is spent. Tell the user that the tool's Gemini took the focus or showed a window on their screen, ask what they saw, run `doctor` (its `foreground`), and start a new job only once the cause is known |
-| `FOREGROUND_UNMEASURED` | `foreground_invariant.reason` says why (`no_start_record`, `no_end_record`, `max_duration`, `sample_errors`, `no_pid_inventory`, `no_tool_dir`, `tracer_missing`, `start_failed: ...`). Needs Windows, `LOCALAPPDATA` set and `scripts/fg_tracer.py` startable with `python -I`. Fix, then repeat the step |
+| `FOREGROUND_UNMEASURED` | `foreground_invariant.reason` says why (`no_start_record`, `no_end_record`, `max_duration`, `sample_errors`, `no_pid_inventory`, `no_tool_dir`, `tracer_missing`, `start_failed: ...`, `watched_pid_ended`: the previous `plan`, `edit` or `collect` was killed, so its trace is not whole; repeating the command once is enough). Needs Windows, `LOCALAPPDATA` set and `scripts/fg_tracer.py` startable with `python -I`. Fix, then repeat the step |
 
 ## Known limitations
 

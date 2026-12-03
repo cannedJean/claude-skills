@@ -1406,7 +1406,7 @@ def relay_python() -> str:
     receives name the same one). Refuses when the confinement hook would not accept it."""
     agy_task = Path(os.environ.get("AGY_TASK") or DEFAULT_AGY_TASK).resolve()
     if not agy_task.is_file():
-        return "python"   # invoke_agy_relay reports AGY_TASK_NOT_FOUND
+        die(f"agy_task.py not found at {agy_task}", 3, code="AGY_TASK_NOT_FOUND")
     mod = _load_module("_agy_task", agy_task)
     try:
         return mod.relay_python() if hasattr(mod, "relay_python") else "python"
@@ -2366,7 +2366,8 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
     A run without an end record (killed / crashed) or one that ended on `max_duration` is `measured: False` (its
     reason kept) even when it recorded events; so is a run whose every sample failed (`sample_errors`) or whose pid
     inventory never once succeeded (`no_pid_inventory`) unless it recorded a violation; a recorded violation always
-    stays `violated: True`."""
+    stays `violated: True`. A synchronous step's record that nobody settled (`orphaned`: deep_research.py died in that
+    step) ended with the watched process while the relay may have gone on: unmeasured too (`watched_pid_ended`)."""
     wait_s = float(FG_STOP_WAIT_S if stop_wait_s is None else stop_wait_s)
     if not isinstance(h, dict):
         return {"measured": False, "reason": "not_started", "violated": False}
@@ -2376,6 +2377,8 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
     if proc is None:
         if h.get("reason"):
             return {"measured": False, "reason": h["reason"], "violated": False}
+        if not h.get("detached_worker") and not h.get("settled"):
+            h["orphaned"] = True
         if not (h.get("detached_worker") or h.get("pid")) or not h.get("path") or not h.get("run_id"):
             return {"measured": False, "reason": "not_started", "violated": False}
         pid = h.get("pid")
@@ -2429,6 +2432,9 @@ def stop_fg_tracer(h: dict | None, *, stop_wait_s: float | None = None) -> dict:
         out["reason"] = "no_samples"
     elif out.get("reason") in FG_UNMEASURED_REASONS:
         out["measured"] = False
+    elif h.get("orphaned") and not out.get("violated"):
+        out["measured"] = False
+        out["reason"] = "watched_pid_ended"
     elif "samples" in out and out.get("samples", 0) == 0 and not out.get("violated"):
         out["measured"] = False
         out["reason"] = "no_samples"
@@ -3081,6 +3087,8 @@ def cmd_plan(a) -> int:
     run_id = f"plan_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
     fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * eff_deadline + 60,
                                       seq=seq, detached_worker=False, status="error")
+    job["fg_tracer"] = _fg_job_record(fg_handle, seq)   # the next step settles it when this process dies here
+    save_job(job_dir, job)
     try:
         rc, agy_summary, dr_res = invoke_agy_relay(
             job_dir, "plan", seq, getattr(a, "dr_skill_dir", None),
@@ -3205,6 +3213,8 @@ def cmd_edit(a) -> int:
     run_id = f"edit_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
     fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * eff_deadline + 60,
                                       seq=seq, detached_worker=False, status=plan_status)
+    job["fg_tracer"] = _fg_job_record(fg_handle, seq)   # the next step settles it when this process dies here
+    save_job(job_dir, job)
     try:
         rc, agy_summary, dr_res = invoke_agy_relay(
             job_dir, "edit", seq, getattr(a, "dr_skill_dir", None),
@@ -3600,8 +3610,9 @@ def cmd_collect(a) -> int:
     if res_now and res_now.get("status") == "error" and res_now.get("seq") == job.get("seq") and approve_clicked_nothing(res_now):
         return finalize_completed_report(job_dir, job, res_now, out_path, fg_handle=saved_fg, a=a)
 
-    # Case 1: Current sequence already produced a completed result.json on disk
-    if res_now and res_now.get("status") == "completed" and res_now.get("seq") == job.get("seq"):
+    # Case 1: Current sequence already produced a completed result.json on disk (one whose trace died with its
+    # deep_research.py was refused as unmeasured: a new collect step reads the report again)
+    if not (saved_fg or {}).get("orphaned") and res_now and res_now.get("status") == "completed" and res_now.get("seq") == job.get("seq"):
         # Drain any progress highlights
         highlights = list(job.get("progress_highlights") or [])
         progress_file = relay_dir / "progress.jsonl"

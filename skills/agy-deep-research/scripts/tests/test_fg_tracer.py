@@ -1154,7 +1154,7 @@ class OrchestratorTracerTests(unittest.TestCase):
 
     def test_tracer_stopped_when_agy_relay_raises(self):
         with mock.patch.object(dr, "invoke_agy_relay", side_effect=RuntimeError("boom")), \
-                mock.patch.object(dr, "start_fg_tracer", return_value={"proc": "h", "started": True}), \
+                mock.patch.object(dr, "start_fg_tracer", return_value={"proc": "h", "started": True, "run_id": "r", "path": "p"}), \
                 mock.patch.object(dr, "stop_fg_tracer", return_value={"measured": True, "violated": False}) as stop:
             with self.assertRaises(RuntimeError):
                 dr.main(["plan", "--job", "j1"], platform="win32", sandbox=False)
@@ -1408,6 +1408,54 @@ class OrchestratorTracerTests(unittest.TestCase):
         self.write_lines(records)
         (self.relay / "result.json").unlink(missing_ok=True)
         (self.relay / "started.json").unlink(missing_ok=True)
+
+    # I3: deep_research.py died inside a synchronous plan / edit / collect step
+    def _die_in(self, argv, relay, records):
+        """Run the step, then put job.json back as it was while the relay ran (what a killed process leaves)."""
+        left = {}
+
+        def dying(*a, **kw):
+            left["job"] = (self.job_dir / "job.json").read_bytes()
+            return relay(*a, **kw)
+
+        popen, _ = self.make_fg_popen(records)
+        with mock.patch.object(dr, "invoke_agy_relay", side_effect=dying):
+            self.run_dr(argv, platform="win32", sandbox=False, fg_popen=popen)
+        (self.job_dir / "job.json").write_bytes(left["job"])
+
+    def _next_plan(self):
+        popen, _ = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", return_value=False),                 mock.patch.object(dr, "invoke_agy_relay", side_effect=self._fake_plan_relay) as relay:
+            rc, res, _, _ = self.run_dr(["plan", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        return rc, res, relay.call_count
+
+    def test_i3_a_dead_plans_violation_is_found_by_the_next_step(self):
+        self._die_in(["plan", "--job", "j1"], self._fake_plan_relay, self._violated_records)
+        rc, res, calls = self._next_plan()
+        self.assertEqual((rc, res["code"], calls), (2, "FOREGROUND_INVARIANT_VIOLATED", 0), res)
+
+    def test_i3_a_dead_edits_trace_counts_as_unmeasured_once(self):
+        """Its tracer ended with deep_research.py (stdin EOF or the watched pid) while the relay may have gone on."""
+        for reason in ("stopped", "watched_pid_ended"):
+            with self.subTest(reason=reason):
+                self.write_job(status="plan_ready", seq=1, url="https://gemini.google.com/app/abc123",
+                               latest_plan="1. x", plan_count=1, plan_iterations=1)
+                self._die_in(["edit", "--job", "j1", "--feedback", "Add Zab comparison."], self._fake_edit_relay,
+                             lambda run, argv, kw: [dict(self._ok_records(run, argv, kw)[0], reason=reason)])
+                rc, res, calls = self._next_plan()
+                self.assertEqual((rc, res["code"], calls), (2, "FOREGROUND_UNMEASURED", 0), res)
+                self.assertEqual(res["foreground_invariant"]["reason"], "watched_pid_ended")
+                self.assertEqual(self._next_plan()[0], 0)
+
+    def test_i3_a_report_of_a_dead_collect_is_fetched_again(self):
+        self._plan_ready(seq=1)
+        self._die_in(["collect", "--job", "j1"], self._fake_report_relay, self._ok_records)
+        popen, _ = self.make_fg_popen(self._ok_records)
+        with mock.patch.object(dr, "pid_alive", return_value=False),                 mock.patch.object(dr, "invoke_agy_relay", side_effect=self._fake_report_relay) as relay:
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+            self.assertEqual((rc, res["code"], relay.call_count), (2, "FOREGROUND_UNMEASURED", 0), res)
+            rc, res, _, _ = self.run_dr(["collect", "--job", "j1"], platform="win32", sandbox=False, fg_popen=popen)
+        self.assertEqual((rc, res["status"], relay.call_count), (0, "completed", 1), res)
 
     def test_r4_collect_case3_enforces_the_saved_violation_before_a_new_relay(self):
         self._dead_worker_job([{"event": "start", "run": "prev"},
