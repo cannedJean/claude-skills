@@ -70,3 +70,11 @@ Update after the user-approved second reload (0 sends): the reply to the second 
 - Budget totals: plan sends 5/5 used; edit 0/1; research 0/2.
 
 Update (user, 2026-12-03): a Deep Research request made by hand produced a report normally. So the account and the service work; the failures come from a difference in the automated path. Leading hypothesis (unproven): the hidden window does not process the streamed reply (the same stall that leaves the reply turn empty) and Gemini ends the request with an error. To rule out next: profile (dedicated vs the user's own), the model / thinking level the driver selects, the prompt text set by SetValue.
+
+## 9. Full-cycle run g4-full (2026-12-03; budget: plan 2, edit 1, research 1)
+
+Hydrogen 높음, short ko prompt. Steps that worked live end to end: plan (card rendered with its countdown, cancelled via 취소), Claude's review against goal.md, edit (feedback sent, revised card, countdown cancelled), approve (one plan_start click, research started: 23→43→75 websites in 50 s). R6 clean throughout.
+
+Then the research stopped progressing: status frozen at "웹사이트 75개 조사 중", the window shows the stop button and no completion. After 3600 s the wait ended RECOVERY_UNAVAILABLE because the sidebar was closed (its toggle only supports expand/collapse; the locator expected invoke) so the return link was not visible. Fixes: 5c2a047 (sidebar toggle expands, recovery opens a closed sidebar) and 995fe9b (recovery never clicks 취소 on a running research; transient errors after a reload are retried; margins). One direct recovery then worked, but the server-loaded page still says 75 websites, unchanged at 13:03 (~100 min after the start).
+
+Open questions: is the research dead or just invisible to the hidden client (check the same conversation in the user's own Gemini)? Was the research stall caused by the hidden window (11-27 one research completed there in 19 min with the switches)? Deferred: with an earlier research's report panel open, recovery returns True while a real countdown keeps ticking (plan wait's own stop covers it, a direct call does not).
