@@ -418,6 +418,11 @@ def main(argv=None) -> int:
         "deep_research": dr_payload,
         "agy_invoked": invoked_info,
     }
+    confinement = os.environ.get("FAKE_AGY_CONFINEMENT")   # "off": the hook missed a tool call; "missing": no record
+    if confinement == "off":
+        summary["confinement"]["enabled"] = False
+    elif confinement == "missing":
+        del summary["confinement"]
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

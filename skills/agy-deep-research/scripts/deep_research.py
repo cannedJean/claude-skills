@@ -605,8 +605,37 @@ def jobs_root() -> Path:
     return Path(base).resolve() / "agy-deep-research" / "jobs"
 
 
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def folder_name_problem(folder: Path) -> str | None:
+    """Why agy's confinement hook would refuse the relay command for this folder (the hook's own rule), else None."""
+    for agy_task in (Path(os.environ.get("AGY_TASK") or DEFAULT_AGY_TASK), DEFAULT_AGY_TASK):
+        hook = agy_task.resolve().parent / "confine_hook.py"
+        if hook.is_file():
+            return _load_module("_confine_hook", hook).relay_path_problem(str(folder))
+    return None   # agy-delegate is missing: AGY_TASK_NOT_FOUND says so
+
+
+def _refuse_folder_name(folder: Path, what: str, hint: str) -> None:
+    why = folder_name_problem(folder)
+    if why:
+        die(f"agy cannot be told to use the {what} {folder}: its confinement hook refuses {why} in a path", 5,
+            code="FOLDER_NAME_REFUSED", hint=hint)
+
+
+JOBS_NAME_HINT = ("set AGY_DR_JOBS to a jobs folder without them (for every command of the job), then start the job "
+                  "there; nothing was started")
+SKILL_NAME_HINT = ("run `setup --target-dir <folder without them>` and pass that folder with `--dr-skill-dir` (or "
+                   "AGY_DR_SKILL_DIR) on every step; nothing was started")
+
+
 def check_job_dir(job_dir: Path) -> Path:
-    """Refuse job directories inside any git repository or at home/root."""
+    """Refuse job directories inside any git repository, at home/root, or with a name agy's hook refuses."""
     resolved = Path(job_dir).expanduser().resolve()
     if resolved == Path.home().resolve() or resolved.parent == resolved:
         die(f"refusing to use {resolved} as job directory (too broad)", 5, code="INVALID_JOB_DIR")
@@ -619,6 +648,7 @@ def check_job_dir(job_dir: Path) -> Path:
                 5,
                 code="GIT_REPO_ESCAPE",
             )
+    _refuse_folder_name(resolved, "job folder", JOBS_NAME_HINT)
     return resolved
 
 
@@ -1021,6 +1051,8 @@ def compute_report_warnings(markdown: str, sources_count: int, job: dict, job_di
     recorded = job.get("goal_sha256")
     if recorded and goal_path.is_file() and sha256_file(goal_path) != recorded:
         warnings.append("GOAL_CHANGED_SINCE_INIT")
+    if job.get("confinement_not_verified"):
+        warnings.append("CONFINEMENT_NOT_VERIFIED")
     return warnings
 
 
@@ -1092,8 +1124,9 @@ def stale_skill_copy(explicit: str | None = None) -> dict | None:
     return None if sync["status"] == "in_sync" else sync
 
 
-def _refuse_stale_skill_copy(a) -> None:
+def _refuse_skill_dir(a) -> None:
     """Every job step stops here, before any tracer, relay or state change."""
+    _refuse_folder_name(resolve_active_dr_skill_dir(getattr(a, "dr_skill_dir", None)), "skill folder", SKILL_NAME_HINT)
     sync = stale_skill_copy(getattr(a, "dr_skill_dir", None))
     if sync:
         die("the agy-side copy of this skill is not this release's: its relay and driver are never run", 3,
@@ -1192,6 +1225,12 @@ def cmd_preflight(a) -> int:
     if stale_skill_copy(getattr(a, "target_dir", None)):
         codes.append("SKILL_COPY_OUT_OF_SYNC")
         warnings.append("the agy-side copy of this skill is not this release's: " + SKILL_COPY_HINT)
+    for folder, hint in ((jobs_root(), JOBS_NAME_HINT),
+                         (resolve_active_dr_skill_dir(getattr(a, "target_dir", None)), SKILL_NAME_HINT)):
+        why = folder_name_problem(folder)
+        if why:
+            codes.append("FOLDER_NAME_REFUSED")
+            warnings.append(f"{folder}: agy's confinement hook refuses {why} in a path: {hint}")
     plat = _platform(a)
     checks["platform"] = {"ok": plat == "win32", "platform": plat}
     if plat != "win32":
@@ -1368,9 +1407,7 @@ def relay_python() -> str:
     agy_task = Path(os.environ.get("AGY_TASK") or DEFAULT_AGY_TASK).resolve()
     if not agy_task.is_file():
         return "python"   # invoke_agy_relay reports AGY_TASK_NOT_FOUND
-    spec = importlib.util.spec_from_file_location("_agy_task", agy_task)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_module("_agy_task", agy_task)
     try:
         return mod.relay_python() if hasattr(mod, "relay_python") else "python"
     except ValueError as exc:
@@ -2683,6 +2720,28 @@ def invoke_agy_relay(
     return cp.returncode, agy_summary, dr_payload
 
 
+def _note_confinement(job: dict, agy_summary: dict, dr_res: dict | None, seq: int, flag: bool = True) -> bool:
+    """Record what agy_task.py reported about the confinement hook, the only barrier of these runs (they pass
+    --dangerously-skip-permissions). False when this relay call produced a result and the hook is not known to have
+    seen every tool call; with `flag` (a research may run) the job's report then carries CONFINEMENT_NOT_VERIFIED."""
+    conf = agy_summary.get("confinement")
+    job["last_confinement"] = conf if isinstance(conf, dict) else {"mode": "deep-research", "enabled": False}
+    if not dr_res or dr_res.get("seq", seq) != seq or job["last_confinement"].get("enabled") is True:
+        return True
+    if flag:
+        job["confinement_not_verified"] = True
+    return False
+
+
+def _fail_unconfined(job_dir: Path, job: dict, res: dict, fg: dict) -> None:
+    """plan / edit: no research runs yet, so nothing of an unconfined run is used."""
+    fail_job(job_dir, job, res, "CONFINEMENT_NOT_VERIFIED",
+             "agy's confinement hook did not see every tool call of this step", 2, status="error",
+             driver_code=res.get("code"), hint="nothing from this step is used; report it to the user (see the job's "
+             ".agy_task folder for what agy did), and start a new job only once the cause is known",
+             foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
+
+
 # --------------------------------------------------------------------------- streaming & finalization
 def stream_progress_and_finalize(
     job_dir: Path,
@@ -2825,7 +2884,7 @@ def write_output_meta(
         "report_warnings": list(report_warnings or []),
         "elapsed_s": float(elapsed_s),
         "progress_highlights": highlights,
-        "confinement": job.get("last_confinement") or {"mode": "deep-research", "enabled": True},
+        "confinement": job.get("last_confinement") or {"mode": "deep-research", "enabled": False},
         "agy_model": job.get("agy_model", DEFAULT_AGY_MODEL),
         "agy_effort": job.get("agy_effort", DEFAULT_AGY_EFFORT),
         "gemini_model": job.get("gemini_model", DEFAULT_GEMINI_MODEL),
@@ -3029,8 +3088,7 @@ def cmd_plan(a) -> int:
         )
     finally:
         fg = stop_fg_tracer(fg_handle)
-    if agy_summary.get("confinement"):
-        job["last_confinement"] = agy_summary["confinement"]
+    confined = _note_confinement(job, agy_summary, dr_res, seq, flag=False)
 
     _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, status="error")
 
@@ -3039,6 +3097,8 @@ def cmd_plan(a) -> int:
         save_job(job_dir, job)
         die("relay/result.json was not produced during plan step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
             foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
+    if not confined:
+        _fail_unconfined(job_dir, job, dr_res, fg)
 
     if dr_res.get("status") != "plan_ready":
         code = dr_res.get("code") or "PLAN_FAILED"
@@ -3152,8 +3212,7 @@ def cmd_edit(a) -> int:
         )
     finally:
         fg = stop_fg_tracer(fg_handle)
-    if agy_summary.get("confinement"):
-        job["last_confinement"] = agy_summary["confinement"]
+    confined = _note_confinement(job, agy_summary, dr_res, seq, flag=False)
 
     _enforce_fg_invariant(job_dir, job, dr_res, fg, a=a, status="error")
 
@@ -3162,6 +3221,8 @@ def cmd_edit(a) -> int:
         save_job(job_dir, job)
         die("relay/result.json was not produced during edit step", 3, code="NO_RELAY_RESULT", agy_rc=rc,
             foreground_invariant=fg, foreground_invariant_violated=bool(fg.get("violated")))
+    if not confined:
+        _fail_unconfined(job_dir, job, dr_res, fg)
 
     if dr_res.get("status") not in ("plan_revised", "plan_ready"):
         code = dr_res.get("code") or "EDIT_FAILED"
@@ -3301,8 +3362,7 @@ def cmd_approve(a) -> int:
     except BaseException:
         stop_fg_tracer(fg_handle)
         raise
-    if agy_summary.get("confinement"):
-        job["last_confinement"] = agy_summary["confinement"]
+    _note_confinement(job, agy_summary, dr_res, seq)
 
     started = read_json_safe(started_file)
     res_now = read_json_safe(result_file)
@@ -3632,8 +3692,7 @@ def cmd_collect(a) -> int:
         except BaseException:
             stop_fg_tracer(fg_handle)
             raise
-        if agy_summary.get("confinement"):
-            job["last_confinement"] = agy_summary["confinement"]
+        _note_confinement(job, agy_summary, dr_res, seq)
         res_after = read_json_safe(result_file) or dr_res
         if res_after and res_after.get("status") == "started":
             if getattr(a, "no_wait", False):
@@ -3667,8 +3726,7 @@ def cmd_collect(a) -> int:
         )
     finally:
         fg = stop_fg_tracer(fg_handle)
-    if agy_summary.get("confinement"):
-        job["last_confinement"] = agy_summary["confinement"]
+    _note_confinement(job, agy_summary, dr_res, seq)
 
     res_after = read_json_safe(result_file) or dr_res
     if not res_after:
@@ -3858,8 +3916,7 @@ def run_cmd_auto(a) -> int:
     except BaseException:
         stop_fg_tracer(fg_handle)
         raise
-    if agy_summary.get("confinement"):
-        job["last_confinement"] = agy_summary["confinement"]
+    _note_confinement(job, agy_summary, dr_res, seq)
 
     result_file = relay_dir / "result.json"
     started_file = relay_dir / "started.json"
@@ -4045,7 +4102,7 @@ def main(argv=None, *, platform: str | None = None, parts_factory=None, runner=N
     a._sandbox, a._fg_popen, a._store_python = sandbox, fg_popen, store_python
     _refuse_store_python(a)
     if a.cmd in JOB_STEPS:
-        _refuse_stale_skill_copy(a)
+        _refuse_skill_dir(a)
     if a.cmd == "preflight":
         return cmd_preflight(a)
     if a.cmd == "setup":

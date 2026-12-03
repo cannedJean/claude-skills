@@ -20,7 +20,7 @@ A driver code keeps the driver's exit code (2 for the codes the driver treats as
 
 | Gate | Enforced at | Check | Codes |
 |---|---|---|---|
-| Job Isolation | every job command | Job directory not inside a git repository, not the home directory or a drive root | `GIT_REPO_ESCAPE`, `INVALID_JOB_DIR` |
+| Job Isolation | every job command | Job directory not inside a git repository, not the home directory or a drive root, and a path agy's confinement hook accepts | `GIT_REPO_ESCAPE`, `INVALID_JOB_DIR`, `FOLDER_NAME_REFUSED` |
 | Dual-File & XML | `init`, `plan`, `auto`, `compose-prompt` | `prompt.md` and `goal.md` differ after whitespace/case normalization; with `--strict-xml` all 5 XML blocks present. Local paths and JSON-only requests are `architecture_warnings`, not refusals | `IDENTICAL_PROMPT_AND_GOAL`, `PROMPT_XML_STRUCTURE_INVALID` |
 | Sensitive keywords | `init`, `plan`, `edit`, `approve` | Substring match of `SENSITIVE_KEYWORDS`. **Warning only** (`warnings`) | |
 | Pre-Plan | `plan`, `edit`, `approve` | `prompt.md` and `goal.md` exist and are non-empty | `PRE_PLAN_GATE_PROMPT_MISSING`, `PRE_PLAN_GATE_GOAL_MISSING` |
@@ -32,7 +32,7 @@ A driver code keeps the driver's exit code (2 for the codes the driver treats as
 | Conversation Identity | `plan`, `edit`, `approve`, `auto`, `collect` | See below | `CONVERSATION_MISMATCH`, `REPORT_PROVENANCE_MISSING`, `NO_CONVERSATION_URL`, `INVALID_CONVERSATION_URL`, `CONVERSATION_URL_CONFLICT` |
 | Collect never starts | `collect` | An enabled start button with no research signal after it is a pending plan, not a research | `COLLECT_WOULD_START`, `COLLECT_STARTED_RESEARCH` |
 | Report Quality | `approve`, `auto`, `collect` | At least `REPORT_MIN_CHARS` characters and a Markdown heading | `REPORT_QUALITY_GATE_FAILED`, `REPORT_STRUCTURE_INVALID` |
-| Report warnings | `approve`, `auto`, `collect` | Flagged, never refused: `NO_SOURCES`, `REFUSAL_SUSPECTED` (a refusal or error phrase near the top and no sources), `GOAL_CHANGED_SINCE_INIT`, and the driver's structural checks `empty_report`, `no_heading`, `no_links`, `empty_table_cell` | |
+| Report warnings | `approve`, `auto`, `collect` | Flagged, never refused: `NO_SOURCES`, `REFUSAL_SUSPECTED` (a refusal or error phrase near the top and no sources), `GOAL_CHANGED_SINCE_INIT`, `CONFINEMENT_NOT_VERIFIED` (agy's confinement hook did not see every tool call of a step that started or collected the research), and the driver's structural checks `empty_report`, `no_heading`, `no_links`, `empty_table_cell` | |
 
 No code counts `edit` rounds, and no code checks the report against `goal.md`: both are your job.
 
@@ -46,6 +46,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 |---|---|---|
 | `GIT_REPO_ESCAPE` | Job path inside a git repository | Pass a bare id to `--job` |
 | `INVALID_JOB_DIR` | Job path is the home directory or a drive root | Bare id |
+| `FOLDER_NAME_REFUSED` | The path of the job folder or of the skill folder agy runs the relay from holds a non-ASCII upper-case letter (Élodie, Ольга) or one of `' & ( ) ! % ^ $ ;`: agy's confinement hook would refuse the only command agy may run. Nothing was started (`preflight`: exit 4) | Follow the `hint`: a jobs folder without them in `AGY_DR_JOBS` (for every command of the job), or a skill copy elsewhere with `--dr-skill-dir` |
 | `MISSING_JOB` / `JOB_NOT_FOUND` | No `--job`, or no such job | Check the id (`init` first) |
 | `INVALID_JOB_STATE` | `job.json` missing or corrupted | Start a new job |
 | `INPUT_FILE_NOT_FOUND` | A `--*-file` does not exist | Fix the path |
@@ -73,6 +74,7 @@ No code counts `edit` rounds, and no code checks the report against `goal.md`: b
 | `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker's result | `status`, then collect later |
 | `WORKER_DIED` (3) | The worker exited without a result | Collect later (it re-attaches to the job's own conversation) |
 | `NO_RELAY_RESULT` (3) | agy wrote no `relay/result.json` (`agy_rc`) | `preflight` (agy signed in?); repeat the step once |
+| `CONFINEMENT_NOT_VERIFIED` | `plan` / `edit`: agy's confinement hook did not see every tool call, or agy_task.py did not report it. Nothing from the step is used; the job is in `error` (`driver_code`: what the step itself ended with). After `approve` / `auto` / `collect` it is a report warning instead, because a research may already run | Tell the user; look at the job's `.agy_task/` logs; a new job only once the cause is known |
 | `AGY_TASK_NOT_FOUND` (3) | `agy-delegate` is not next to this skill | Install `agy-delegate`, or set `AGY_TASK` |
 | `REPORT_FILE_MISSING` | A completed result without the staged report; set aside | `collect` again |
 | `REPORT_QUALITY_GATE_FAILED` / `REPORT_STRUCTURE_INVALID` | Report under 400 characters, or no Markdown heading | Show the user `relay/report_<seq>.md`; a new job with a fixed prompt |

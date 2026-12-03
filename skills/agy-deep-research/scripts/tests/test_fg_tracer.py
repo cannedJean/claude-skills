@@ -30,6 +30,7 @@ USER_GEMINI = 100      # the user's own Gemini on the default desktop
 OURS = 7000            # our verified instance (hidden desktop)
 EXPLORER = 50
 SECRET_TITLE = "비밀 대화 제목 test@example.invalid"
+CONFINED = {"confinement": {"enabled": True}}   # what agy_task.py reports after a confined run
 VALID_REPORT_MD = "# Report Title\n\n" + ("Detailed research finding with empirical benchmarks. " * 15) + "\n"
 
 
@@ -1022,14 +1023,14 @@ class OrchestratorTracerTests(unittest.TestCase):
                "url": "https://gemini.google.com/app/abc123", "plan": "1. Investigate Raft\n2. Compare Paxos",
                "plan_count": 1}
         dr.write_json_atomic(job_dir / "relay" / "result.json", res)
-        return 0, {}, res
+        return 0, CONFINED, res
 
     def _fake_edit_relay(self, job_dir, step, seq, *_a, **_kw):
         res = {"relay_version": 2, "step": "edit", "seq": seq, "status": "plan_revised",
                "url": "https://gemini.google.com/app/abc123", "plan": "1. Investigate Raft\n2. Add Zab",
                "plan_count": 2}
         dr.write_json_atomic(job_dir / "relay" / "result.json", res)
-        return 0, {}, res
+        return 0, CONFINED, res
 
     def _fake_report_relay(self, job_dir, step, seq, *_a, **_kw):
         staged = dr.staged_report_path(job_dir, seq)
@@ -1043,7 +1044,7 @@ class OrchestratorTracerTests(unittest.TestCase):
             st = {"relay_version": 2, "step": step, "seq": seq, "status": "started", "pid": os.getpid()}
             dr.write_json_atomic(job_dir / "relay" / "started.json", st)
         dr.write_json_atomic(job_dir / "relay" / "result.json", res)
-        return 0, {}, res
+        return 0, CONFINED, res
 
     def test_plan_with_our_instance_in_the_foreground_fails_with_exit_2(self):
         popen, calls = self.make_fg_popen(self._violated_records)
@@ -1072,7 +1073,7 @@ class OrchestratorTracerTests(unittest.TestCase):
             res = {"relay_version": 2, "step": "plan", "seq": seq, "status": "error", "code": "PLAN_TIMEOUT",
                    "exit_code": 2, "message": "plan timed out"}
             dr.write_json_atomic(job_dir / "relay" / "result.json", res)
-            return 0, {}, res
+            return 0, CONFINED, res
 
         popen, _ = self.make_fg_popen(self._violated_records)
         with mock.patch.object(dr, "invoke_agy_relay", side_effect=failing_plan):
@@ -1519,7 +1520,7 @@ class OrchestratorTracerTests(unittest.TestCase):
             res = {"relay_version": 2, "step": "plan", "seq": seq, "status": "error", "code": "PLAN_TIMEOUT",
                    "exit_code": 2, "message": "plan timed out"}
             dr.write_json_atomic(job_dir / "relay" / "result.json", res)
-            return 0, {}, res
+            return 0, CONFINED, res
 
         for name, relay in (("die NO_RELAY_RESULT", no_result), ("fail_job PLAN_TIMEOUT", plan_error),
                             ("raise", RuntimeError("boom"))):

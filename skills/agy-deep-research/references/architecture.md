@@ -65,7 +65,9 @@ Only nodes inside the page's single `main` landmark, outside the sidebar region 
 - **Shell**: one `run_command` shape only, `INTERP [FLAGS] <dr skill dir>\scripts\relay_step.py --job <job dir>` (`--job=<job dir>` also accepted): INTERP a bare `python` / `python3` / `py` (optionally `.exe`) or the literal interpreter path of the hook; FLAGS from `-u -B -E -s -S -O -OO`; nothing after the job dir (no `--worker`: the relay starts its own worker); no `'` `^` `%` `!` `&` `|` `<` `>` `(` `)` `;` `` ` `` `$` or newline. Anything else: `rule: "shell"`.
 - **Reads**: the job dir and the deep-research skill dir only (`rule: "path"` elsewhere).
 - **Writes**: the job dir only, and never `job.json`, `prompt.md`, `goal.md`, `feedback_*.md`, anything under `relay/` (request, result, started, foreground and tracer files, driver state, staged reports, conversation pin, progress), executable or Python files, or files named like the interpreter (`rule: "protected"`). The relay's own writes come from its child processes, which the hook does not see.
-- **Browser and MCP tools**: denied (`rule: "tool"`).
+- **Every other tool**: denied (`rule: "tool"`), except agy's own `finish` and `manage_task`. agy runs with `--dangerously-skip-permissions`, so the hook is the only barrier.
+
+`agy_task.py` reports whether the hook saw every tool call (`confinement.enabled`). `plan` and `edit` fail closed without it (`CONFINEMENT_NOT_VERIFIED`); a research started or collected without it keeps its report, with that name among `report_warnings`.
 
 **Local paths agy receives.** agy must be given absolute paths: its prompt names the relay script and the job folder, and by default both lie under the user's profile folder, so the model sees that folder's name. The paths cannot be left out, only moved: cli.md, "Keeping the profile folder's name out of agy's input".
 
