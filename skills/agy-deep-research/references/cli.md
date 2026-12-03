@@ -96,6 +96,16 @@ An invalid effort exits 5 (`INVALID_EFFORT`).
 
 `AGY_DR_JOBS` (jobs root), `AGY_DR_SKILL_DIR` / `AGY_CONFINE_DR_DIR` (agy skill dir), `AGY_TASK` (path of `agy_task.py`), `AGY_DR_VENV` (driver venv), `AGY_DR_POLL_INTERVAL` (stream poll), `GEMINI_DR_PLAN_MAX_WAIT` (plan-card wait cap). `LOCALAPPDATA` must be set: the tool directory and the app's stub are found through it.
 
+### Keeping the profile folder's name out of agy's input
+
+agy's prompt holds the absolute paths of the relay script and the job folder, and `relay/request.json`, which agy may read, also holds those of the driver and the driver venv. By default they lie under the user's profile folder. A user who does not want that folder's name sent can move them, for example to `D:\agy-dr`:
+
+- `AGY_DR_JOBS=D:\agy-dr\jobs`: the jobs root. It must be outside every git repository (`GIT_REPO_ESCAPE`) and set for every command of the job.
+- `AGY_DR_VENV=D:\agy-dr\venv`: the driver venv. Set it before `setup --with-venv`, which creates the venv there, and for every later command.
+- `--dr-skill-dir D:\agy-dr\skill` on `plan`, `edit`, `approve`, `auto` and `collect` (or `AGY_DR_SKILL_DIR` for all of them): the copy of the relay and driver. Create it first with `setup --target-dir D:\agy-dr\skill`; without `relay_step.py` in it, the steps silently use this skill's own folder instead.
+
+When agy is told to use a full interpreter path instead of `python` (architecture.md, "Layers"), that path is in the prompt too: put a Python outside the profile first on PATH. This covers what agy is given, not every file it may read: `job.json` in the job folder still records `--out` and the tracer's stop file under `%LOCALAPPDATA%`.
+
 ## Scripts Claude never runs directly
 
 `relay_step.py` (agy runs it), `run_deep_research.py` (the relay runs it), `fg_tracer.py` (`deep_research.py` runs it). Running them by hand skips the gates, the confinement or the R6 measurement.

@@ -67,6 +67,8 @@ Only nodes inside the page's single `main` landmark, outside the sidebar region 
 - **Writes**: the job dir only, and never `job.json`, `prompt.md`, `goal.md`, `feedback_*.md`, anything under `relay/` (request, result, started, foreground and tracer files, driver state, staged reports, conversation pin, progress), executable or Python files, or files named like the interpreter (`rule: "protected"`). The relay's own writes come from its child processes, which the hook does not see.
 - **Browser and MCP tools**: denied (`rule: "tool"`).
 
+**Local paths agy receives.** agy must be given absolute paths: its prompt names the relay script and the job folder, and by default both lie under the user's profile folder, so the model sees that folder's name. The paths cannot be left out, only moved: cli.md, "Keeping the profile folder's name out of agy's input".
+
 This is why a prompt must be self-contained: neither agy nor Gemini can read the user's repository.
 
 ## Job directory
