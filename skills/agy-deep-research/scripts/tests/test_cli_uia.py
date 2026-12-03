@@ -403,6 +403,13 @@ class DoctorTests(CliHarness):
         self.assertEqual((rc, res["code"]), (2, "FOREGROUND_INVARIANT_VIOLATED"))
         self.assertGreaterEqual(res["foreground"]["ours"]["visible_window_samples"], 1)
 
+    def test_doctor_failure_keeps_the_foreground_measurement(self):
+        self.host.ensure = mock.Mock(side_effect=gh.HostError("HOST_START_TIMEOUT", "did not appear"))
+        rc, res, _, _ = self.run_cli(["doctor"], parts=self.parts(FakeTree(page()), fg_os=FakeFg()))
+        self.assertEqual((rc, res["code"]), (3, "HOST_START_TIMEOUT"))
+        self.assertTrue(res["foreground"]["measured"])
+        self.assertFalse(res["foreground"]["violated"])
+
     def test_doctor_violation_before_ensure_returns_or_when_ensure_raises_is_reported(self):
         fg = FakeFg()
 

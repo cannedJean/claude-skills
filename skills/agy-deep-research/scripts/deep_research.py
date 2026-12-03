@@ -1573,7 +1573,7 @@ def _emit(obj: dict) -> None:
     print(json.dumps(privacy.scrub(obj), ensure_ascii=False, indent=2), flush=True)
 
 
-def _fail(cmd: str, exc: BaseException) -> int:
+def _fail(cmd: str, exc: BaseException, **extra) -> int:
     rdr = _rdr()
     code, message, details = rdr._describe(exc)
     rc = rdr.exit_code_for(code)
@@ -1584,6 +1584,7 @@ def _fail(cmd: str, exc: BaseException) -> int:
         rec["details"] = details
     if code == "UIA_UNAVAILABLE":
         rec["setup_command"] = setup_command()
+    rec.update(extra)
     log(f"ERROR: {cmd}: {code}")
     _emit(rec)
     return rc
@@ -1808,6 +1809,7 @@ def cmd_doctor(a) -> int:
     rc = _unsupported("doctor", a)
     if rc is not None:
         return rc
+    out: dict = {"status": "ok", "command": "doctor", "foreground": None}
     try:
         rc = _uia_reexec(a)
         if rc is not None:
@@ -1815,7 +1817,6 @@ def cmd_doctor(a) -> int:
         parts = _parts(a)
         locs = _locs(parts)
         host = parts.host
-        out: dict = {"status": "ok", "command": "doctor", "foreground": None}
         tracer = _doctor_tracer(parts)
         doctor_exc = None
         snap = None
@@ -1834,7 +1835,7 @@ def cmd_doctor(a) -> int:
             _emit(out)
             return 2
         if doctor_exc is not None:
-            return _fail("doctor", doctor_exc)
+            raise doctor_exc
         if a.snapshot and snap is not None:
             base = Path(parts.tool_dir) if parts.tool_dir is not None else tool_dir()
             path = base / "doctor" / ("snapshot-%s.json" % _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -1846,7 +1847,7 @@ def cmd_doctor(a) -> int:
         _emit(out)
         return 0
     except Exception as exc:  # noqa: BLE001 - every failure becomes one scrubbed error record
-        return _fail("doctor", exc)
+        return _fail("doctor", exc, foreground=out["foreground"])   # measured even when doctor failed
 
 
 def _doctor_run(a, parts: CliParts, locs: dict, host, out: dict, add_pids: Optional[Callable[[list], None]]):
