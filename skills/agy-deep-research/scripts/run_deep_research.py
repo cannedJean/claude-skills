@@ -440,7 +440,7 @@ def valid_state(rec) -> bool:
     return (isinstance(rec, dict) and set(rec) == STATE_KEYS
             and rec["step"] in ("plan", "edit")
             and isinstance(rec["url"], str) and bool(steps.CONVERSATION_RE.match(rec["url"]))
-            and rec["cancel"] in ("cancel_button", "edit_fallback")
+            and rec["cancel"] in ("cancel_button", "edit_fallback", "reloaded")
             and _is_int(rec["cards"]) and rec["cards"] >= 1
             and rec["host_mode"] in ("D1", "D2")
             and _is_int(rec["browser_pid"]) and rec["browser_pid"] > 0

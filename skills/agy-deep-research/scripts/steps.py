@@ -38,6 +38,20 @@ Rules (spec section 11, Task 8 rulings):
   recorded in exc.stop_attempt), then propagates. While a response runs, a card count below
   `prev_cards` or a newest card without its start also means UNREVIEWED_START.
   Fail closed, never retried.
+- Plan/edit reload recovery (spec 11-8, G4 fix 7, measured 2026-12-02/03 on a hidden window: the newest reply turn
+  stayed an empty container for the whole card wait): at most ONE recover_conversation per card wait, only when, in
+  one snapshot, render_stall_s passed since the wait began, no new card was seen, stop_response is absent with its
+  positive anchor (never while Gemini writes), the reply is not rendered (no model-response turn after the newest
+  user-query turn, or the newest one has no named allowed descendant), the job's return link is visible now, and the
+  card wait still has room for a whole recovery (_recovery_budget_s; the relay deadline never kills a reload). False ->
+  no second recovery (PLAN_TIMEOUT at the end); CONVERSATION_MISMATCH / UNEXPECTED_SURFACE propagate. Afterwards the
+  poll is re-bound and new cards are found by POSITION (start-holding turns at plan-control index >= the plan-control
+  count before the send), since node ids changed. A card first seen after the reload with an enabled start and no
+  countdown (measured: a reloaded card has none) is verified for cancel_verify_s (start enabled, no stop_response, no
+  research status/title/done phrase) and accepted with cancel "reloaded"; never the plan_edit stop. A reloaded card
+  that shows a countdown takes the normal stops; one whose start is disabled, or research progress, is
+  UNREVIEWED_START. Result and wait errors carry `recoveries: [{at, why: "reply_not_rendered", ok}]` (only when one
+  ran).
 - Acts: only BackendError (pattern missing, element gone, COM/OS error) counts
   as "did not act" and falls through to the next stop; its type name is
   recorded (UI_ACTION_FAILED.error, COUNTDOWN_NOT_CANCELLED.act_errors).
@@ -108,8 +122,9 @@ Error codes (StepError.code; "started?" = may research have started):
     GEMINI_ERROR_RESPONSE  the newest response holds an error phrase (never retried). started? no (plan/edit);
                            approve (read after the Invoke): possible - the Invoke was delivered and Gemini answered
                            with an error turn; collect later, never approve again
-    PLAN_TIMEOUT           no new card within card_timeout_s; stop_response invoked first if present. started?
-                           possible (a card may have been missed) - check details.stop_invoked
+    PLAN_TIMEOUT           no new card within card_timeout_s (also after the one reload recovery, details.recoveries);
+                           stop_response invoked first if present. started? possible (a card may have been missed) -
+                           check details.stop_invoked
     PLAN_CARD_COUNT_MISMATCH  more than one new card; every new card's cancel was invoked and no progress was
                            seen afterwards (else UNREVIEWED_START). started? unlikely
     PLAN_CARD_UNRECOGNISED a turn-scoped plan_start lookup unexpectedly matched (internal guard). started? possible
@@ -200,6 +215,7 @@ class StepConfig:
     complete_hold_s: float = 20     # the completion combination must hold this long (spec 23.3)
     max_wait_s: float = 4 * 3600    # hard cap of the research wait, separate from the stall timer
     backend_retries: int = 3        # consecutive BackendErrors tolerated while reading the tree in the wait
+    render_stall_s: float = 90      # plan/edit card wait: empty reply turn this long -> the one reload recovery
 
 
 # -- small helpers -----------------------------------------------------------
@@ -855,9 +871,15 @@ def _start_live(ctx: LocatorContext, turn_id: str) -> bool:
 
 
 def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: int,
-           prev_ids: Optional[frozenset] = None):
+           prev_ids: Optional[frozenset] = None, base_controls: Optional[int] = None):
     cards = _cards(ctx)
-    if prev_ids is None:
+    if base_controls is not None:
+        # after a reload recovery node ids changed: a new card is a start-holding turn at plan-control POSITION
+        # >= base_controls (the plan-control turns before the send keep their places; a reloaded older card keeps
+        # its controls, its start disabled)
+        fresh = {t.id for t in _control_turns(ctx)[base_controls:]}
+        new = [(t, s) for t, s in cards if t.id in fresh]
+    elif prev_ids is None:
         new = cards[prev_cards:]
     else:   # the edit: a new card is one whose turn id was not a plan-control turn before (X2-A-1; never a count, an
         # older card may lose its start in the very snapshot the revised card renders)
@@ -901,14 +923,16 @@ def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: 
     return None
 
 
-def _verify(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str) -> Tuple[bool, LocatorContext]:
-    """Every snapshot for cancel_verify_s: start enabled, no stop_response; at the end no 취소."""
+def _verify(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str,
+            research: bool = False) -> Tuple[bool, LocatorContext]:
+    """Every snapshot for cancel_verify_s: start enabled, no stop_response; at the end no 취소. `research` (a
+    reloaded card): a research status, thought title or done phrase after the card is progress too."""
     ok = True
     deadline = cfg.clock() + cfg.cancel_verify_s
     while True:
         c = poll.snap()
         state = _card_state(c, turn_id)
-        if state == "progress":
+        if state == "progress" or (research and _research_seen(c)):
             _unreviewed(tree, poll, cfg, c, method)
         if state != "ok":
             ok = False
@@ -933,6 +957,35 @@ def _wait_canned(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str) 
         cfg.sleep(poll.interval())
 
 
+def _reply_unrendered(ctx: LocatorContext) -> bool:
+    """The hidden window did not render the reply (live 2026-12-02/03): there is no model-response turn after the
+    newest user-query turn (our prompt/feedback), or the newest one is empty (no allowed descendant with a name)."""
+    prefix = _prefix(ctx.locs)
+    after: List[Node] = []
+    for n, anc in ctx.doc.walk():
+        aid = n.automation_id or ""
+        if aid.startswith(USER_QUERY_PREFIX) and not any((a.automation_id or "").startswith(USER_QUERY_PREFIX)
+                                                         for a in anc):
+            after = []
+        elif aid.startswith(prefix) and not any((a.automation_id or "").startswith(prefix) for a in anc):
+            after.append(n)
+    if not after:
+        return True
+    newest = after[-1]
+    return not any(n.id != newest.id and n.id in ctx.allowed and _norm(n.name) for n, _ in newest.walk())
+
+
+def _recovery_budget_s(cfg: StepConfig) -> float:
+    """Worst-case wall time of one recover_conversation: two menu waits, the reload and the re-bind, the return link
+    retry, the countdown watch (and its final read)."""
+    return 2 * cfg.ui_timeout_s + 2 * cfg.bind_timeout_s + RETURN_LINK_WAIT_S + 2 * cfg.cancel_verify_s
+
+
+def _research_seen(ctx: LocatorContext) -> bool:
+    sigs = _signals(ctx)
+    return bool(sigs.statuses or sigs.titles or sigs.done)
+
+
 def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optional[frozenset] = None) -> dict:
     def timeout(c):
         turns = _turns(c)
@@ -940,26 +993,81 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optiona
         if last is not None and not _find_in(last, c, "plan_start") and (
                 _find_in(last, c, "plan_edit") or _find_in(last, c, "plan_retry_without_dr")):
             _raise_turn_miss(c, last, "plan_start")
-        raise StepError("PLAN_TIMEOUT", {"waited_s": round(cfg.card_timeout_s, 1), "cards": len(_cards(c))})
+        raise StepError("PLAN_TIMEOUT", dict({"waited_s": round(cfg.card_timeout_s, 1), "cards": len(_cards(c))},
+                                             **rec()))
 
     holder = {}
+    start = cfg.clock()
+    deadline = start + cfg.card_timeout_s
+    recoveries: list = []
+    base = len(prev_ids) if prev_ids is not None else prev_cards   # plan-control turns before the send
+
+    def rec() -> dict:
+        return {"recoveries": list(recoveries)} if recoveries else {}
+
+    def maybe_recover(c) -> None:
+        """Spec 11-8 (G4 fix 7): at most one reload recovery per card wait, only when the reply was not rendered
+        for render_stall_s, Gemini is not writing (stop_response absent with its anchor), the return link is
+        visible and the recovery fits inside the card wait."""
+        now = cfg.clock()
+        if (recoveries or now - start < cfg.render_stall_s or deadline - now < _recovery_budget_s(cfg)
+                or _absent(c, "stop_response", "prompt_input") is not True or not _reply_unrendered(c)
+                or not _return_link_visible(c, poll.url)):
+            return
+        entry = {"at": round(now - start, 1), "why": "reply_not_rendered", "ok": False}
+        recoveries.append(entry)
+        entry["ok"] = bool(recover_conversation(tree, poll.locs, cfg, poll.url))   # MISMATCH/SURFACE propagate
+        if entry["ok"]:
+            poll.doc_id = bind_conversation(tree, poll.url).id   # node ids changed: re-bound document
+            holder["recovered"] = True
+            return
+        # failed (no second recovery): keep waiting on the job's document if it is still (or again) there; if
+        # the reload left another page, the next poll fails closed (CONVERSATION_MISMATCH)
+        try:
+            doc_id = bind_conversation(tree, poll.url).id
+        except (StepError,) + BackendError:
+            return
+        if doc_id != poll.doc_id:
+            poll.doc_id = doc_id
+            holder["recovered"] = True   # ids may have changed: new cards by position from now on
 
     def watch(c):
-        turn = _watch(tree, poll, cfg, c, prev_cards, prev_ids)
+        if holder.get("recovered"):
+            turn = _watch(tree, poll, cfg, c, prev_cards, None, base)
+        else:
+            turn = _watch(tree, poll, cfg, c, prev_cards, prev_ids)
         if turn is not None:
             holder["ctx"] = c
-        return turn
+            return turn
+        maybe_recover(c)
+        return None
 
-    turn = poll.until(cfg.card_timeout_s, watch, "plan_card", timeout)
+    try:
+        turn = poll.until(cfg.card_timeout_s, watch, "plan_card", timeout)
+    except StepError as exc:
+        if recoveries and "recoveries" not in exc.details:
+            exc.details["recoveries"] = privacy.scrub(list(recoveries))
+        raise
     last = holder["ctx"]
     method = None
     ok = False
     errors: list = []
-    # first stop: the countdown cancel, the moment the card is seen
-    cancel = _find_in(turn, last, "plan_cancel_countdown")
-    if cancel and _try_act(tree, cancel[0], ("invoke",), "plan_cancel_countdown", errors):
-        method = "cancel_button"
-        ok, last = _verify(tree, poll, cfg, turn.id, method)
+    if holder.get("recovered") and not _find_in(turn, last, "plan_cancel_countdown"):
+        # a card first seen after the reload with an enabled start and no countdown (measured: a reloaded card has
+        # none): nothing to cancel. Verify it; never the plan_edit stop (it would post a canned turn)
+        method = "reloaded"
+        ok, last = _verify(tree, poll, cfg, turn.id, method, research=True)
+        if not ok and not _cancel_visible(last, turn.id):
+            raise StepError("COUNTDOWN_NOT_CANCELLED", dict({"cancel": method, "act_errors": errors}, **rec()))
+        if not ok:
+            method = None   # a countdown rendered late: the normal stops below
+    if not ok:
+        # first stop: the countdown cancel, the moment the card is seen
+        card = _turn_by_id(last, turn.id)
+        cancel = _find_in(card, last, "plan_cancel_countdown") if card is not None else []
+        if cancel and _try_act(tree, cancel[0], ("invoke",), "plan_cancel_countdown", errors):
+            method = "cancel_button"
+            ok, last = _verify(tree, poll, cfg, turn.id, method)
     if not ok:
         # second stop: plan_edit (no/failed cancel, or the cancel had no effect)
         card = _turn_by_id(last, turn.id)
@@ -972,9 +1080,9 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optiona
         elif method is None:
             _verify(tree, poll, cfg, turn.id, "none")  # nothing could stop it: still watch for progress
     if not ok:
-        raise StepError("COUNTDOWN_NOT_CANCELLED", {"cancel": method or "none", "act_errors": errors})
+        raise StepError("COUNTDOWN_NOT_CANCELLED", dict({"cancel": method or "none", "act_errors": errors}, **rec()))
     card = _turn_by_id(last, turn.id)
-    result = privacy.scrub({"cancel": method, "cards": len(_control_turns(last))})
+    result = privacy.scrub(dict({"cancel": method, "cards": len(_control_turns(last))}, **rec()))
     result["plan_text"] = extract_plan_text(card, last.allowed)  # scrubbed line by line
     return result
 
@@ -1396,8 +1504,8 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3). Returns False
     when a step of the sequence cannot be done (menu or link missing, a backend error, the reload never shows the
     fresh chat, a countdown that cannot be cancelled); raises CONVERSATION_MISMATCH when the re-entry lands on any
-    other URL or never re-binds, and UNEXPECTED_SURFACE when a document outside `surfaces_allowed` shows up. The
-    only caller is wait_research (at most once, after stall_s)."""
+    other URL or never re-binds, and UNEXPECTED_SURFACE when a document outside `surfaces_allowed` shows up. Callers:
+    wait_research (at most once, after stall_s) and the plan/edit card wait (at most once, reply not rendered)."""
     try:
         return _recover(tree, locs, cfg, url)
     except StepError as exc:
