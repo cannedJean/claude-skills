@@ -23,7 +23,7 @@ No browser, no debugging port, no app patch: the app's install folder is never w
 ## Requirements
 
 - Windows 10 or 11 (x64) with the Gemini desktop app installed for the current user, and a Google account with Deep Research access.
-- Python 3.9+ (developed and tested on 3.12).
+- Python 3.9+, not the Microsoft Store one (developed and tested on 3.12).
 - The skill's own driver venv with `comtypes==1.4.11`, installed hash-pinned by `setup --with-venv` into `%LOCALAPPDATA%\agy-deep-research\venv`.
 - Antigravity CLI (`agy`) signed in, and the sibling skill `agy-delegate` (`../agy-delegate/scripts/agy_task.py`).
 - A one-time `signin`: the dedicated profile opens visibly and the user signs in there by hand.

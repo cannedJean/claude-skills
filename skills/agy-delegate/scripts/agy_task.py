@@ -155,7 +155,7 @@ DEEP_RESEARCH_FRAME = """You are acting strictly as the relay operator for Gemin
 Rules:
 - Work ONLY inside this directory: {workdir}
 - You must run ONLY the relay operator script using run_command:
-    python "{dr_dir}/scripts/relay_step.py" --job "{workdir}"
+    {python} "{dr_dir}/scripts/relay_step.py" --job "{workdir}"
   Do NOT run any other shell commands. Shell chaining and redirection metacharacters are strictly blocked.
 - Do NOT edit or overwrite caller control files: prompt.md, goal.md, feedback_*.md, job.json, and nothing at all
   under relay/ (relay/request.json, relay/result.json, relay/started.json, relay/foreground.jsonl, relay/fg_*,
@@ -177,10 +177,39 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
-def die(msg: str, code: int):
+def die(msg: str, code: int, /, **extra):
     log("ERROR: " + msg)
-    print(json.dumps({"status": "error", "exit_code": code, "message": msg}, ensure_ascii=False))
+    print(json.dumps({"status": "error", "exit_code": code, "message": msg, **extra}, ensure_ascii=False))
     sys.exit(code)
+
+
+STORE_PYTHON_RE = re.compile(r"[\\/]WindowsApps(?=[\\/\s]|$)", re.I)
+# what confine_hook.py refuses anywhere in a relay command line (DR_FORBIDDEN_CHARS), plus a quote inside a path
+HOOK_FORBIDDEN = "'^%!&|<>();`\r\n$\""
+
+
+def uses_store_python(exe: str) -> bool:
+    """A Microsoft Store Python, or a venv made from one (pyvenv.cfg names its home). Windows redirects the files it
+    creates under %LOCALAPPDATA% into a private folder: the relay's results would be invisible to every other process."""
+    texts = [exe, os.path.realpath(exe)]
+    with contextlib.suppress(OSError):
+        texts.append((Path(exe).parent.parent / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace"))
+    return any(STORE_PYTHON_RE.search(t) for t in texts)
+
+
+def relay_python() -> str:
+    """The interpreter agy is told to run relay_step.py with (deep_research.py calls this too, so both texts agy gets
+    agree): the bare name `python`, or, when that is a Store Python or nothing, the literal sys.executable, the only
+    path confine_hook.py accepts. ValueError when the hook would refuse that path."""
+    exe = sys.executable or ""
+    found = shutil.which("python")
+    if found and (not uses_store_python(found) or uses_store_python(exe)):   # a Store sys.executable is no better
+        return "python"
+    if not exe or any(c in HOOK_FORBIDDEN or (c.isspace() and c != " ") or (ord(c) > 127 and c.lower() != c)
+                      for c in exe):
+        raise ValueError(f"`python` on PATH is missing or a Microsoft Store Python, and the confinement hook cannot "
+                         f"accept the path of the running one: {exe!r}")
+    return f'"{exe}"' if " " in exe else exe   # unquoted where possible: PowerShell does not run a quoted path
 
 
 def find_agy(explicit=None) -> str:
@@ -581,6 +610,13 @@ def cmd_run(a) -> int:
         if not task.strip().startswith("/"):
             task = f"/teamwork {task.strip()}"
 
+    relay_py = "python"
+    if is_dr and not a.bare:
+        try:
+            relay_py = relay_python()
+        except ValueError as e:
+            die(str(e), 3, code="RELAY_PYTHON_UNUSABLE")
+
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     workdir = Path(a.workdir).resolve() if a.workdir else (Path.cwd() / "agy_tasks" / stamp)
     if workdir == Path.home() or workdir.parent == workdir:
@@ -615,7 +651,8 @@ def cmd_run(a) -> int:
     if is_dr and not a.bare:
         dr_dir_str = str(dr_dir).replace("\\", "/")
         workdir_str = str(workdir).replace("\\", "/")
-        prompt = DEEP_RESEARCH_FRAME.format(workdir=workdir_str, dr_dir=dr_dir_str, task=task.strip(), inputs=inputs)
+        prompt = DEEP_RESEARCH_FRAME.format(workdir=workdir_str, dr_dir=dr_dir_str, python=relay_py,
+                                            task=task.strip(), inputs=inputs)
     elif a.bare or task.strip().startswith("/"):
         prompt = task.strip() + "\n" + inputs
     else:

@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import datetime as _dt
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -1168,6 +1169,11 @@ def cmd_preflight(a) -> int:
     if plat != "win32":
         codes.append("UNSUPPORTED_PLATFORM")
         checks["platform"]["code"] = "UNSUPPORTED_PLATFORM"
+    checks["python"] = {"ok": not _store_python(a)}
+    if not checks["python"]["ok"]:
+        codes.append("STORE_PYTHON_UNSUPPORTED")
+        checks["python"]["code"] = "STORE_PYTHON_UNSUPPORTED"
+        warnings.append("this is the Microsoft Store Python: " + STORE_PYTHON_HINT)
     checks["uia"] = uia_check()
     if not checks["uia"]["ok"]:
         codes.append("UIA_UNAVAILABLE")
@@ -1227,6 +1233,37 @@ def _platform(a) -> str:
     return getattr(a, "_platform", None) or sys.platform
 
 
+STORE_PYTHON_HINT = ("run this skill with a python.org or Anaconda Python instead (its full path in place of `python`); "
+                     "nothing was written or started")
+
+
+def is_store_python(*paths) -> bool:
+    """Does any of these paths (sys.executable, its real path, sys.base_prefix) belong to a Microsoft Store Python?
+    Windows redirects the files such a Python creates under %LOCALAPPDATA% into its package's private folder, so the
+    venv, host.json, the profile and the job files would be invisible to every other process."""
+    return any("\\windowsapps\\" in str(p or "").replace("/", "\\").lower() for p in paths)
+
+
+def _store_python(a) -> bool:
+    """is_store_python for this process; off in the test sandbox (the tests may run under one) unless injected."""
+    if _platform(a) != "win32":
+        return False
+    injected = getattr(a, "_store_python", None)
+    if injected is not None:
+        return bool(injected)
+    return os.environ.get("AGY_DR_TEST_SANDBOX") != "1" and is_store_python(
+        sys.executable, os.path.realpath(sys.executable), sys.base_prefix)
+
+
+def _refuse_store_python(a) -> None:
+    """Every command that writes tool state stops here, before it writes or starts anything."""
+    writes = a.cmd in ("doctor", "signin", "app", "init", "plan", "edit", "approve", "auto", "collect") or (
+        a.cmd == "setup" and a.with_venv)
+    if writes and _store_python(a):
+        die("this is the Microsoft Store Python: Windows hides the files it writes under %LOCALAPPDATA% from every "
+            "other process", 3, code="STORE_PYTHON_UNSUPPORTED", command=a.cmd, hint=STORE_PYTHON_HINT)
+
+
 def tool_dir() -> Path:
     """%LOCALAPPDATA%\\agy-deep-research (host.json, host.lock, venv, doctor snapshots) - never the app's dir."""
     return Path(gemini_host.default_state_path()).parent
@@ -1275,7 +1312,25 @@ def driver_python() -> str:
             code="UIA_UNAVAILABLE", setup_command=setup_command(),
             checks={"python": chk["python"], "comtypes": chk["comtypes"], "pin": chk["pin"]},
             hint="with the user's consent run `setup --with-venv`, then repeat the step (nothing was changed)")
+    relay_python()   # refuses here too, while the job is untouched
     return os.path.abspath(str(venv_python(Path(chk["venv"]))))
+
+
+def relay_python() -> str:
+    """The interpreter agy runs relay_step.py with, as the agy_task.py that will start agy decides it (both texts agy
+    receives name the same one). Refuses when the confinement hook would not accept it."""
+    agy_task = Path(os.environ.get("AGY_TASK") or DEFAULT_AGY_TASK).resolve()
+    if not agy_task.is_file():
+        return "python"   # invoke_agy_relay reports AGY_TASK_NOT_FOUND
+    spec = importlib.util.spec_from_file_location("_agy_task", agy_task)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        return mod.relay_python() if hasattr(mod, "relay_python") else "python"
+    except ValueError as exc:
+        die(str(exc), 3, code="RELAY_PYTHON_UNUSABLE",
+            hint="put a python.org or Anaconda Python first on PATH, or run this skill with one whose path has none of "
+                 "the characters ' ^ % ! & | < > ( ) ; ` $; no relay step was started")
 
 
 def _run_command(argv: list, env: dict | None = None) -> int:
@@ -2509,14 +2564,14 @@ def save_job(job_dir: Path, job: dict) -> None:
     write_json_atomic(job_dir / "job.json", job)
 
 
-def build_relay_task_prompt(step: str, seq: int, job_dir: Path, dr_skill_dir: Path) -> str:
+def build_relay_task_prompt(step: str, seq: int, job_dir: Path, dr_skill_dir: Path, python: str = "python") -> str:
     job_str = str(job_dir).replace("\\", "/")
     dr_str = str(dr_skill_dir).replace("\\", "/")
     if RELAY_TASK_TEMPLATE.is_file():
         tpl = read_text(RELAY_TASK_TEMPLATE)
-        return tpl.format(step=step, seq=seq, job_dir=job_str, dr_skill_dir=dr_str)
+        return tpl.format(python=python, step=step, seq=seq, job_dir=job_str, dr_skill_dir=dr_str)
     return (
-        f"Run `python \"{dr_str}/scripts/relay_step.py\" --job \"{job_str}\"` to execute step '{step}' (seq {seq}), "
+        f"Run `{python} \"{dr_str}/scripts/relay_step.py\" --job \"{job_str}\"` to execute step '{step}' (seq {seq}), "
         "then read `relay/result.json` (or `relay/started.json`) and report the structured result. "
         + RELAY_NO_RETRY[3:]
     )
@@ -2535,7 +2590,7 @@ def invoke_agy_relay(
         die(f"agy_task.py not found at {agy_task}", 3, code="AGY_TASK_NOT_FOUND")
     dr_skill_dir = resolve_active_dr_skill_dir(target_skill_dir)
     job_data = read_json_safe(job_dir / "job.json") or {}
-    task_prompt = build_relay_task_prompt(step, seq, job_dir, dr_skill_dir)
+    task_prompt = build_relay_task_prompt(step, seq, job_dir, dr_skill_dir, relay_python())
 
     if not agy_model:
         agy_model = job_data.get("agy_model") or normalize_agy_model(
@@ -3929,13 +3984,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None, *, platform: str | None = None, parts_factory=None, runner=None,
-         sandbox: bool | None = None, fg_popen=None) -> int:
-    """`platform`, `parts_factory` (a -> CliParts), `runner` (argv -> exit code), `sandbox` and `fg_popen` are test
-    injections."""
+         sandbox: bool | None = None, fg_popen=None, store_python: bool | None = None) -> int:
+    """`platform`, `parts_factory` (a -> CliParts), `runner` (argv -> exit code), `sandbox`, `fg_popen` and
+    `store_python` are test injections."""
     argv = list(sys.argv[1:] if argv is None else argv)
     a = build_parser().parse_args(argv)
     a._argv, a._platform, a._parts_factory, a._runner = argv, platform, parts_factory, runner
-    a._sandbox, a._fg_popen = sandbox, fg_popen
+    a._sandbox, a._fg_popen, a._store_python = sandbox, fg_popen, store_python
+    _refuse_store_python(a)
     if a.cmd == "preflight":
         return cmd_preflight(a)
     if a.cmd == "setup":

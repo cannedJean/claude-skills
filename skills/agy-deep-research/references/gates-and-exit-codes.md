@@ -86,6 +86,8 @@ A `collect` that starts a new relay step while the job's current step left an er
 | Code | Exit | Meaning | Next |
 |---|---|---|---|
 | `UNSUPPORTED_PLATFORM` | 4 | Not Windows | Stop |
+| `STORE_PYTHON_UNSUPPORTED` | 4 in `preflight`, else 3 | `deep_research.py` runs under the Microsoft Store Python (or a venv made from one): Windows hides the files it writes under `%LOCALAPPDATA%` from every other process. `setup --with-venv`, `signin`, `doctor`, `app` and the job steps refuse before writing or starting anything | Run the skill with a python.org or Anaconda Python (its full path in place of `python`) |
+| `RELAY_PYTHON_UNUSABLE` | 3 | The `python` on PATH is missing or a Microsoft Store Python, and the path of the running one has a character the confinement hook refuses (for example parentheses), so agy cannot be told to use it. agy was not started | Put a python.org or Anaconda Python first on PATH, or run the skill with one in a plain path; repeat |
 | `UIA_UNAVAILABLE` | 4 in `preflight`, else 3 | No driver venv / pinned comtypes (`setup_command`), or comtypes cannot load in the Python that runs the driver. A job step (`plan`, `edit`, `approve`, `collect` that would start a relay, `auto`) checks the venv first and refuses before any relay or tracer starts; the job is unchanged | With consent `setup --with-venv`, then repeat the step |
 | `APP_NOT_INSTALLED` | 4 in `preflight`, else 3 | No Gemini stub or `app-<version>` folder | The user installs the Gemini desktop app |
 | `UIA_SETUP_FAILED` | 3 | venv creation or the hash-pinned install failed (`failed`, `exit_code`) | Show the user; no other install route |

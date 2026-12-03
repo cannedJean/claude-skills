@@ -15,6 +15,7 @@ Claude Code (orchestrator, plan and report reviewer)
   ├─ 2. skills/agy-delegate/scripts/agy_task.py run --deep-research -w <job dir>
   │     agy runs headless under confine_hook.py (AGY_CONFINE_MODE=deep-research), on agy's own hidden desktop
   │     agy may run exactly: python "<dr skill dir>/scripts/relay_step.py" --job "<job dir>"
+  │     (the literal interpreter path replaces `python` when PATH has none or only the Microsoft Store Python)
   │
   ├─ 3. scripts/relay_step.py (stdlib): turns <job>/relay/request.json into ONE driver run, writes relay/result.json
   │     runs the driver and its probe with request.json's `python` (the driver venv, comtypes) as `<python> -I -X utf8`

@@ -25,7 +25,7 @@ You (Claude) orchestrate; Gemini Deep Research runs on the user's own subscripti
 
 ## First-time setup (once per PC)
 
-Needs Windows, Python 3.9+, the Gemini desktop app installed for the user, `agy` signed in, and the sibling skill `agy-delegate`. What the user does by hand: agree to the venv download, and sign in once in step 3.
+Needs Windows, Python 3.9+ (not the Microsoft Store one), the Gemini desktop app installed for the user, `agy` signed in, and the sibling skill `agy-delegate`. What the user does by hand: agree to the venv download, and sign in once in step 3.
 
 1. `$DR preflight` (read-only). Exit 4: read `checks` / `codes`; `checks.agy_preflight` not ok means agy is missing or signed out. `UNSUPPORTED_PLATFORM`: stop. `APP_NOT_INSTALLED`: the user installs the Gemini desktop app. `sync_status` not `in_sync`: run `$DR setup`.
 2. `checks.uia.ok: false` (`UIA_UNAVAILABLE`): ask the user, then `$DR setup --with-venv`. It downloads the hash-pinned `comtypes==1.4.11` from PyPI into the skill's own venv (`%LOCALAPPDATA%\agy-deep-research\venv`); nothing is installed into the system Python.

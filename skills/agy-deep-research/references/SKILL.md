@@ -22,7 +22,7 @@ This skill runs **Gemini Deep Research** in the locally installed **Gemini deskt
    ```
    python "<this skill's directory>/scripts/relay_step.py" --job "<job directory>"
    ```
-   Nothing else on the command line: no `--worker`, no other argument, no redirection or chaining. The confinement hook denies every other command (`rule: "shell"`).
+   The task may name a full interpreter path instead of `python`: copy it as written. Nothing else on the command line: no `--worker`, no other argument, no redirection or chaining. The confinement hook denies every other command (`rule: "shell"`).
 2. Read `<job>/relay/result.json`, or `<job>/relay/started.json` when the request's `mode` is `"detach"`.
 3. Report `status`, `step`, `code`, `url`, `plan_count`, `report_chars`, `sources_count` and a one-sentence operational summary. Never retype or paraphrase the plan text or the report body: the caller reads the files itself.
 4. On any error code, report it without retrying.
