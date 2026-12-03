@@ -93,7 +93,8 @@ Rules (spec section 11, Task 8 rulings):
   (RESEARCH_TIMEOUT), with every sleep clamped to the remaining budget. A BackendError while reading the tree is
   retried up to backend_retries consecutive times, then re-raised; other errors propagate. Progress lines go to
   on_progress as "[Ns] Progress: <text>" (relay PROGRESS_RE), status and title scrubbed individually before joining.
-  Wait errors carry longest_no_change_s, recoveries and last_status in their details.
+  Wait errors carry longest_no_change_s, recoveries and last_status in their details, and left_conversation when a failed
+  recovery left the app on another page.
 - recover_conversation (spec 11-12, 20-8/9, 21.3): the `recover` the driver passes to wait_research. Only when the
   return link is visible in the bound document now: app menu `보기 -> 새로고침` -> exactly the fresh-chat URL ->
   sidebar opened if closed -> the return link matched by URL value only (retried RETURN_LINK_WAIT_S) -> re-bind to
@@ -127,8 +128,8 @@ Error codes (StepError.code; "started?" = may research have started):
                            (plan_edit or the feedback), stop_response is invoked first if present. started? no (the
                            plan card is not touched by these waits)
     NO_PLAN_CARD           edit_plan/approve found no plan card. started? no
-    SAFETY_BLOCKED         the newest response holds a safety phrase. started? no
-    GEMINI_ERROR_RESPONSE  the newest response holds an error phrase (never retried). started? no (plan/edit);
+    SAFETY_BLOCKED         the newest response, no longer being written, holds a safety phrase. started? no
+    GEMINI_ERROR_RESPONSE  the newest response, no longer being written, holds an error phrase (never retried). started? no (plan/edit);
                            approve (read after the Invoke): possible - the Invoke was delivered and Gemini answered
                            with an error turn; collect later, never approve again
     PLAN_TIMEOUT           no new card within card_timeout_s (also after the one reload recovery, details.recoveries);
@@ -914,7 +915,8 @@ def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: 
                   else None)
         _unreviewed(tree, poll, cfg, ctx, method)
     turns = _turns(ctx)
-    stop_running = _absent(ctx, "stop_response", "prompt_input") is False
+    stop_absent = _absent(ctx, "stop_response", "prompt_input")
+    stop_running = stop_absent is False
     if stop_running and len(cards) < prev_cards:
         _unreviewed(tree, poll, cfg, ctx, None)  # an earlier card lost its start while a response runs
     if not turns:
@@ -928,6 +930,8 @@ def _watch(tree, poll: _Poll, cfg: StepConfig, ctx: LocatorContext, prev_cards: 
         _raise_turn_miss(ctx, last, "plan_start")
     if stop_running and (_find_in(last, ctx, "plan_edit") or _find_in(last, ctx, "plan_retry_without_dr")):
         _unreviewed(tree, poll, cfg, ctx, None)  # the newest card has no start left and a response runs
+    if stop_absent is not True:
+        return None   # still being written: a plan may quote a phrase, and ending here would leave its countdown running
     text = _turn_text(last)
     if _phrase_hit(text, ctx.locs.get("safety_phrases")):
         raise StepError("SAFETY_BLOCKED", {})
@@ -1446,6 +1450,15 @@ def _open_sidebar_for_link(tree, ctx: LocatorContext, cfg: StepConfig, url: str,
             _close_sidebar(tree, ctx.locs, url)
 
 
+def _left(tree, url: str) -> dict:
+    """After a failed recovery: {"left_conversation": True} when no document shows the job's conversation any more (the
+    app stays on a new chat, and no step navigates back)."""
+    try:
+        return {} if any(d.value == url for d in tree.documents()) else {"left_conversation": True}
+    except BackendError:
+        return {}
+
+
 def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                   on_progress: Optional[Callable[[str], None]] = None,
                   recover: Optional[Callable[[str], bool]] = None) -> WaitResult:
@@ -1478,7 +1491,7 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                 last_text = sigs.text
                 if on_progress is not None:
                     on_progress("[%ds] Progress: %s" % (int(now - start), sigs.text))
-            if sigs.error and sigs.stop_absent is True:
+            if sigs.error and sigs.stop_absent is True and not sigs.done:   # a finished report may quote a phrase
                 raise StepError("GEMINI_ERROR_RESPONSE", info())
             if sigs.complete:
                 if done_since is None or changed:
@@ -1507,12 +1520,13 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                     entry["error"] = type(exc).__name__
                 except StepError as exc:   # CONVERSATION_MISMATCH after the reload: recorded, then re-raised
                     entry["error"] = exc.code
+                    exc.details.update(_left(tree, url))
                     raise
                 finally:
                     if opened:
                         _close_sidebar(tree, locs, url)
                 if not entry["ok"]:
-                    raise StepError("RESEARCH_STALLED", info(reason="recovery_failed"))
+                    raise StepError("RESEARCH_STALLED", info(reason="recovery_failed", **_left(tree, url)))
                 last_sig, last_change = None, cfg.clock()
             rem = deadline - cfg.clock()
             if rem <= 0:

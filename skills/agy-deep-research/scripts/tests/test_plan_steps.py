@@ -552,6 +552,22 @@ class PlanFlowTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
         self.assertEqual(tree.actions, [])  # never retried
 
+    def test_a_phrase_in_a_turn_still_being_written_never_ends_the_wait(self):
+        """A partly rendered plan may quote one: ending the step there left its countdown running."""
+        for state in ("error", "safety"):
+            with self.subTest(state=state):
+                spec = load("plan_flow_ko.json")
+                partial = copy.deepcopy(spec["states"][state])
+                stop = next(n for n in nodes({"states": {"x": spec["states"]["bound"]}}) if n["id"] == "b_stop")
+                next(n for n in nodes({"states": {"x": partial}}) if n["id"] == "composer")["children"].append(
+                    copy.deepcopy(stop))
+                spec["states"]["partial"] = partial
+                spec["state"] = "bound"
+                set_auto(spec, "bound", "partial", 2)
+                spec["auto"].append({"from": "partial", "to": "card", "after_snapshots": 3})
+                res = steps.wait_plan_and_cancel(AutoTree(spec), locs(), cfg(), BOUND, 0)
+                self.assertEqual(res["cancel"], "cancel_button")
+
     def test_generic_error_reply_is_recognised(self):
         # live 2026-12-02: the reply turn held only this text plus its action buttons
         for fixture, old, text in (
@@ -571,12 +587,10 @@ class PlanFlowTests(unittest.TestCase):
                 self.assertEqual(tree.actions, [])
 
     def test_server_capacity_reply_is_recognised(self):
-        # live 2026-12-03: the reply turn held only this text (ko measured, en synthetic)
+        # live 2026-12-03: the reply turn held only this text (ko; no English wording was measured, so none is listed)
         for fixture, old, text in (
                 ("plan_flow_ko.json", "요청하신 작업을 처리하는 중에 오류가 발생했습니다. 다시 시도해 주시겠어요?",
-                 "서버 용량이 부족합니다. 나중에 다시 시도해 보세요."),
-                ("plan_flow_en_synthetic.json", "Something went wrong while processing your request.",
-                 "Gemini is at capacity right now. Please try again later.")):
+                 "서버 용량이 부족합니다. 나중에 다시 시도해 보세요."),):
             with self.subTest(fixture=fixture):
                 spec = load(fixture)
                 spec["state"] = "bound"

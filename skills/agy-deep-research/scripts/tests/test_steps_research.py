@@ -901,6 +901,28 @@ class WaitTests(unittest.TestCase):
                 self.assertEqual(len(rec.calls), 1)
                 self.assertFalse(cm.exception.details["recoveries"][0]["ok"])
 
+    def test_a_failed_recovery_says_when_it_left_the_conversation(self):
+        for raises in (False, True):
+            for left in (False, True):
+                with self.subTest(raises=raises, left=left):
+                    clock, spec = Clock(), self._stuck()
+                    spec["states"]["new_chat"] = copy.deepcopy(spec["states"]["r03"])
+                    doc_of(spec, "new_chat")["value"] = steps.FRESH_URL
+                    tree = TimelineTree(spec, clock)
+                    steps.approve(tree, locs(), cfg(clock), BOUND)
+
+                    def recover(_url):
+                        if left:
+                            tree.jump("new_chat")
+                        if raises:
+                            raise steps.StepError("CONVERSATION_MISMATCH", {"reason": "not_rebound"})
+                        return False
+
+                    with self.assertRaises(steps.StepError) as cm:
+                        steps.wait_research(tree, locs(), cfg(clock), BOUND, None, recover)
+                    self.assertEqual(cm.exception.code, "CONVERSATION_MISMATCH" if raises else "RESEARCH_STALLED")
+                    self.assertEqual(cm.exception.details.get("left_conversation", False), left)
+
     def test_recover_step_error_propagates(self):
         clock = Clock()
 
@@ -1042,6 +1064,16 @@ class WaitTests(unittest.TestCase):
         with self.assertRaises(steps.StepError) as cm:
             approve_and_wait(spec)
         self.assertEqual(cm.exception.code, "GEMINI_ERROR_RESPONSE")
+
+    def test_a_completed_research_wins_over_an_error_phrase(self):
+        spec = load("research_flow_ko.json")
+        for st in ("complete", "complete_chip"):
+            if st not in spec["states"]:
+                continue
+            turns = [d for d in walk(doc_of(spec, st)) if (d.get("automation_id") or "").startswith("model-response")]
+            turns[-1]["children"].append({"id": "quoted", "ct": "Text", "name": "보고서: 서버 용량이 부족합니다"})
+        _, _, wait, _, _ = approve_and_wait(spec)
+        self.assertTrue(wait.complete)
 
     def test_every_new_error_code_is_documented(self):
         for code in ("ALREADY_STARTED", "PLAN_CARD_STALE", "RESEARCH_NOT_STARTED", "RESEARCH_STALLED",
