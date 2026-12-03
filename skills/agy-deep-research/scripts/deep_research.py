@@ -163,6 +163,9 @@ EDIT_FALLBACK_NOTE = ("the countdown was stopped through the plan's edit button,
                       "feedback with `edit` first, then approve the revised plan")
 UNTOUCHED_HINT = ("nothing was typed or clicked and the reviewed plan still stands: fix the cause (see relay_result), then "
                   "repeat the step")
+UNTOUCHED_PLAN_HINT = (   # a plan step opens a new chat before it types
+    "nothing was typed and the reviewed plan is unchanged: fix the cause (see relay_result), then repeat `plan`. "
+    "Approving or editing the reviewed plan instead " + NOT_SHOWN + ".")
 PLAN_CARD_STALE_HINT = (
     "nothing was clicked: the plan card on screen is not the one this job reviewed (or no reviewed plan state was "
     "recorded for this conversation). Read the current plan again (edit) or start a new job; never approve blind."
@@ -438,7 +441,7 @@ def fail_job(job_dir: Path, job: dict, res: dict, code: str, msg: str, exit_code
     if code == "COLLECT_WOULD_START":
         hint = WOULD_START_PENDING_HINT if job["status"] in PLAN_STATES else WOULD_START_LOST_HINT
     elif not hint and job["status"] in PLAN_STATES and touched_nothing(res):
-        hint = UNTOUCHED_HINT
+        hint = UNTOUCHED_PLAN_HINT if res.get("step") == "plan" else UNTOUCHED_HINT
     if hint:
         extra.setdefault("hint", hint)
     if not completed:   # a completed job keeps its accepted report's record; the refusal is in job["rejections"]

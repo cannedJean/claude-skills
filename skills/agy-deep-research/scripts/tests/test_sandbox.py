@@ -53,6 +53,11 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("agy-dr-sandbox-", cur)
         self.assertEqual(os.environ["AGY_DR_TEST_SANDBOX"], "1")
 
+    def test_the_agy_side_skill_copy_is_never_the_users(self):
+        d = os.environ.get("AGY_DR_SKILL_DIR", "")
+        self.assertTrue(os.path.isdir(d), d)
+        self.assertEqual(os.listdir(d), [])
+
     def test_real_gemini_dir_value(self):
         # computed in a fresh interpreter from a known LOCALAPPDATA (not from sandbox's own AGY_DR_REAL_* record)
         env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_DR_") and k != "PYTHONPATH"}

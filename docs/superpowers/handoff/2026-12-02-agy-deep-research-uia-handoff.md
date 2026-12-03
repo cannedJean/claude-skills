@@ -116,3 +116,28 @@ Open:
 - Not verified live: `auto`, `collect` through the agy relay, the research wait's stall recovery.
 
 Next: whole-branch final review, then G5 (PR and replacing the installed copies, user approval).
+
+## 12. Final review (2026-12-03)
+
+Two reviewers read the whole branch, one half each. Their Critical and Important findings were fixed, and a re-review of the fixes found no Critical or Important ones. Everything below was tested with fakes only.
+
+| Finding | Commits |
+|---|---|
+| Critical: an old agy-side copy of the skill accepted new requests and could patch the user's real Gemini. Requests now carry `RELAY_VERSION` 3, and steps refuse a copy that differs (`SKILL_COPY_OUT_OF_SYNC`) | 1b58056 |
+| A plan or edit made without agy's confinement was accepted. It now fails with `CONFINEMENT_NOT_VERIFIED`; a research already started only gets a warning | f856466, 6d0d32d |
+| Folder names that would reach agy or a command line unsafely: `FOLDER_NAME_REFUSED` | 6d0d32d, 91ca8d7 |
+| The foreground trace of a killed plan, edit or collect was never settled; the next step now settles it | 54f243e |
+| Remaining Importants and minors: what a failed step leaves behind, error phrases on a half-written plan, room for the reload recovery in `auto` | c2c6592, 0fb49ca, 9fb40ac, 91ca8d7 |
+| The last four minors: test sandbox, hint of a failed second plan, two doc lines | the commit that adds this section |
+
+The default relay model is agy `hydrogen` with effort high (user's choice, 2c9e8cd).
+
+Before the next use and the next live run:
+- Run `setup` (user approval) wherever an agy-side copy of the skill exists, after every skill update. This PC has none.
+- Check that `confinement.enabled` is true on the first plan step. Without it, plan and edit fail. It was true in all 7 recorded live jobs.
+
+Not verified live: `auto`, `collect` through the agy relay, the research wait's stall recovery, and every fix after job g4-full2 (sections 11 and 12).
+
+Deferred: time limits on calls into the app in `doctor`, `signin` and `app close`; closing the hidden app automatically; a sign-in check at each step; inline citation markers; the `pro` / `argon` relay aliases.
+
+Live budget: zero. Next: G5 (PR and replacing the installed copies), user approval needed.

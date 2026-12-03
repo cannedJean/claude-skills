@@ -43,7 +43,7 @@ D1 passes none. `gemini_host.build_launch_command` refuses any other switch, and
 
 ## Visible windows that are allowed
 
-Only `signin` shows a window: it starts the dedicated profile **on the default desktop** so the user can sign in and answer first-run dialogs, logs only `signed_in=true/false`, then quits it through the app menu. It refuses (`HOST_BUSY`) while any instance of the tool runs. Its output has `visible_mode: true`. No other command, and no job step, has a visible mode: `deep_research.py` has no `--show` option, and the driver ignores the relay's `show` field.
+Only `signin` shows a window: it starts the dedicated profile **on the default desktop** so the user can sign in and answer first-run dialogs, logs only `signed_in=true/false`, then quits it through the app menu. It refuses (`HOST_BUSY`) while any instance of the tool runs. Its output has `visible_mode: true`. No other command, and no job step, has a visible mode: `deep_research.py` has no `--show` option.
 
 ## Lifetime, closing, orphans
 

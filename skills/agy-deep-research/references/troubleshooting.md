@@ -50,7 +50,7 @@ The research wait reads the tree only; it never refreshes while progress (node c
 | End | When | Then |
 |---|---|---|
 | `completed` | No stop button, the done phrase and a report control, held for 20 seconds | Report gates, step 7 of SKILL.md |
-| `RESEARCH_TIMEOUT` | The wait reached its cap, which `--timeout` sets (default 4200 s) | Collect later; a longer research may need `collect --timeout` larger than the default |
+| `RESEARCH_TIMEOUT` | The wait reached its cap, which `--timeout` sets (default 4200 s) | Collect later; a longer research may need `collect --timeout` larger than the default. When the start click had no effect (the plan card still waits in the Gemini app), `collect` also waits the whole `--timeout` and ends here: check the card in the app, or try a short `--timeout` first, then start a new job |
 | `RECOVERY_UNAVAILABLE` | `stall_s` (3600 s) without change, and the job's return link (a sidebar link whose url equals the job's) is not visible now, also after opening a closed sidebar; nothing refreshed | Collect later |
 | `RESEARCH_STALLED` | No change for `stall_s` again after the one recovery (app menu reload, back through that link), or the recovery failed | Collect later; if the app was left on a new chat, see below |
 

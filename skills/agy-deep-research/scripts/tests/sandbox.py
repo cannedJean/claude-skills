@@ -345,6 +345,10 @@ def install() -> None:
             d = tempfile.mkdtemp(prefix=_MARK)
             os.environ[var] = d
             atexit.register(_orig_rmtree, d, True)
+        # an empty agy-side skill folder: the user's own copy under ~/.gemini never decides a test
+        d = tempfile.mkdtemp(prefix="agy-dr-noskill-")
+        os.environ["AGY_DR_SKILL_DIR"] = d
+        atexit.register(_orig_rmtree, d, True)
     os.environ[_DONE_FLAG] = "1"
     if _SHIM_VAR not in os.environ:
         _make_shim()

@@ -136,6 +136,14 @@ class Orchestrator(DeepResearchTestBase):
         rc, out, _ = self.run_dr(["approve", "--job", "j1", "--reason", REASON])
         self.assertEqual((rc, out.get("status")), (0, "completed"), out)
 
+    def test_a_failed_second_plan_says_the_app_may_have_left_the_reviewed_plan(self):
+        self.plan()
+        rc, out, _ = self.run_dr(["edit", "--job", "j1", "--feedback", "Add C."], scenario="host_busy")
+        self.assertEqual(out.get("hint"), dr.UNTOUCHED_HINT)
+        rc, out, _ = self.run_dr(["plan", "--job", "j1"], scenario="host_busy")   # a plan opens a new chat before it types
+        self.assertIn("still shows this job's conversation", out.get("hint") or "")
+        self.assertNotIn("still stands", out["hint"])
+
     def test_a_worker_that_failed_untouched_puts_the_plan_back_at_collect(self):
         job = self.plan()
         self.run_dr(["approve", "--job", "j1", "--reason", REASON, "--no-wait"], scenario="host_busy_worker")
