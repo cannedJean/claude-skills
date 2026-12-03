@@ -339,7 +339,14 @@ class RenderRuleTests(unittest.TestCase):
         md = self._render(_n("a", "Text", "첫 문단."), _n("b", "Text", "둘째 문단?"), _n("c", "Text", "Third!"),
                           _n("d", "Text", "괄호 (문장.)"), _n("e", "Text", "4번째。"), _n("f", "Text", "끝"),
                           _n("g", "Text", "(괄호로 시작"))
-        self.assertEqual(md, "첫 문단. 둘째 문단? Third! 괄호 (문장.) 4번째。 끝(괄호로 시작")
+        self.assertEqual(md, "첫 문단. 둘째 문단? Third! 괄호 (문장.)4번째。 끝(괄호로 시작")
+
+    def test_no_space_is_added_inside_a_sentence(self):
+        for runs, want in ((("메인 .", "db"), "메인 .db"), (("메인 ", ".", "db"), "메인 .db"),
+                           (('"끝." ', "이라고"), '"끝." 이라고'), (('"끝."', "이라고"), '"끝."이라고'),
+                           (("(끝.)", "이라고"), "(끝.)이라고"), (("(참고).", "다음"), "(참고). 다음")):
+            md = self._render(*[_n("r%d" % i, "Text", t) for i, t in enumerate(runs)])
+            self.assertEqual(md, want)
 
     def test_no_space_inside_inline_code_join(self):
         md = self._render(_n("a", "Text", "미국표준협회(ANSI)가 "), _n("b", "Text", "ANSI X3.135-1986"),
@@ -381,8 +388,30 @@ class RenderRuleTests(unittest.TestCase):
 
     def test_an_existing_sources_heading_is_not_repeated(self):
         for title in ("참고 출처 (Sources)", "5. 참고 출처", "Sources"):
-            md = self._render(_n("h", "Text", title, role="heading", heading=2), self._link("a"))
-            self.assertEqual(md, "## %s\n\n1. [a](https://example.org/a)" % title)
+            md = self._render(_n("h", "Text", title, role="heading", heading=2), _n("t", "Text", "본문"),
+                              _n("chip", "Button", "자세히 알아보기"), _n("g", "Group", children=[self._link("a")]))
+            self.assertEqual(md, "## %s\n\n본문\n\n1. [a](https://example.org/a)" % title)
+
+    def test_a_sources_heading_earlier_in_the_body_does_not_suppress_the_new_one(self):
+        md = self._render(_n("h", "Text", "Sources", role="heading", heading=2), _n("t", "Text", "본문"),
+                          _n("h2", "Text", "결론", role="heading", heading=2), _n("t2", "Text", "끝"),
+                          _n("chip", "Button", "자세히 알아보기"), _n("g", "Group", children=[self._link("a")]))
+        self.assertTrue(md.endswith("## 결론\n\n끝\n\n## 참고 출처 (Sources)\n\n1. [a](https://example.org/a)"), md)
+
+    def test_a_heading_right_before_the_links_is_kept_alone(self):
+        md = self._render(_n("h", "Text", "관련 링크", role="heading", heading=2),
+                          _n("g", "Group", children=[self._link("a"), self._link("b")]))
+        self.assertEqual(md, "## 관련 링크\n\n1. [a](https://example.org/a)\n2. [b](https://example.org/b)")
+
+    def test_a_last_paragraph_that_is_only_a_link_is_no_source(self):
+        head = [_n("h", "Text", "제목", role="heading", heading=1), _n("t", "Text", "본문"),
+                _n("chip", "Button", "자세히 알아보기")]
+        body = "# 제목\n\n본문\n\n- [p](https://example.org/p)"
+        self.assertEqual(self._render(*head, self._link("p")), body)
+        sources = _n("g", "Group", children=[self._link("a"), self._link("b")])
+        want = body + ("\n\n## 참고 출처 (Sources)\n\n1. [a](https://example.org/a)\n2. [b](https://example.org/b)")
+        self.assertEqual(self._render(*head, self._link("p"), sources), want)
+        self.assertEqual(self._render(*head, self._link("p"), _n("chip2", "Button", "자세히 알아보기"), sources), want)
 
     def test_link_lists_inside_the_body_get_no_heading(self):
         md = self._render(_n("h", "Text", "제목", role="heading", heading=1), self._link("a"),

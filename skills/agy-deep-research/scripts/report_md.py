@@ -25,8 +25,8 @@ Rendering (to_markdown)
     - Consecutive inline children of one block (Text runs, Hyperlinks) are joined with NO separator:
       Chromium splits a sentence into runs at inline code / emphasis / quote boundaries.
       Whitespace (incl. NBSP and newlines) is collapsed to one space. Paragraph boundaries are not in
-      the tree, so one space is added when a run ends with sentence-final punctuation and the next
-      starts with a letter/digit. All other whitespace is exactly what the runs carry ("메인 " + ".db").
+      the tree, so one space is added when a run ends a sentence (a word or bracket, then . ? !) and the next
+      starts with a letter/digit; never after a closing quote/bracket or a punctuation-only run. All other whitespace is exactly what the runs carry ("메인 " + ".db").
       A Group without a block role (BLOCK_ROLES) holding only inline content is joined inline.
       Table cells (Chromium's own join of runs) also lose spaces before , . ; : ) and after (.
     - A control (Button, Edit, MenuItem, ..., embedded Document) is skipped but ends the paragraph:
@@ -35,14 +35,16 @@ Rendering (to_markdown)
     - Table (role grid/table) -> rows (role row) -> cells; a leaf cell's text is its Name (the live
       tree has no Text child in cells). First row is the GFM header; `|` escaped.
     - List / ListItem -> "- " items. A run made only of hyperlinks -> one "- " item per link.
-    - Such a run at the very end of a report with headings is the cited-sources list: numbered "1. " items (what
-      relay_step.count_sources and deep_research.py count) under `## 참고 출처 (Sources)`, which is not added when
-      the report already has a sources heading.
+    - Such a run at the very end of a report with headings is the cited-sources list when it is a group of links (live
+      shape) or holds several: numbered "1. " items (what relay_step.count_sources and deep_research.py count) under
+      `## 참고 출처 (Sources)`, which is not added when a heading stands right before the links or the last H1/H2 is
+      a sources heading. A last paragraph that is only a link stays a body block.
     - Only a Hyperlink whose URL (Value, else aria href) is http(s) becomes [text](url); others are
       plain text. The "새 창에서 열기" / "opens in a new window" suffix is dropped from link text.
 """
 import json
 import re
+from itertools import groupby
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -81,8 +83,8 @@ BLOCK_ROLES = frozenset({"heading", "list", "listitem", "table", "grid", "treegr
 
 _WS = re.compile(r"\s+")
 _HTTP = re.compile(r"^https?://", re.I)
-_SENT_END = re.compile(r"[.?!。][)\]\"'”’]*$")
-_SOURCES_HEADING = re.compile(r"^#{2,6} (?:\d+\. ?)?(?:참고 출처(?: ?\(Sources\))?|Sources)$", re.I)
+_SENT_END = re.compile(r"[^\s.?!。][.?!。]+$")
+_SOURCES_HEADING = re.compile(r"^#{1,2} (?:\d+\. ?)?(?:참고 출처(?: ?\(Sources\))?|Sources)$", re.I)
 _CELL_SPACE_PUNCT = re.compile(r"\s+(?=[,.;:)](?:[\s,.;:)]|$))")
 _CELL_OPEN_SPACE = re.compile(r"\(\s+")
 
@@ -147,15 +149,16 @@ def _first_char(piece: str) -> str:
 
 
 def _join(parts) -> str:
-    """Join inline runs with no separator, except: one space after sentence-final punctuation when the
-    next run starts with a letter/digit (flat sibling paragraphs). The runs themselves are never changed."""
-    acc = ""
+    """Join inline runs with no separator, except: one space after a run that ends a sentence when the next
+    run starts with a letter/digit (flat sibling paragraphs). The runs themselves are never changed."""
+    acc = prev = ""
     for p in parts:
         if not p:
             continue
-        if acc and _SENT_END.search(acc) and _first_char(p).isalnum():
+        if _SENT_END.search(prev) and any(ch.isalnum() for ch in prev) and _first_char(p).isalnum():
             acc += " "
         acc += p
+        prev = p
     return acc
 
 
@@ -363,21 +366,25 @@ def _pieces(group: Node, allowed) -> List[tuple]:
 
 
 class _LinkRun(str):
-    """A rendered block made only of hyperlinks, one "- " line each."""
+    """A rendered block made only of hyperlinks, one "- " line each; `grouped`: they came from a wrapper Group."""
+    grouped = False
 
 
 def _blocks(node: Node, allowed, out: List[str]) -> None:
-    run: List[tuple] = []  # (is_link, markdown)
+    run: List[tuple] = []  # (is_link, markdown, in a wrapper Group)
 
     def flush():
         if not run:
             return
-        texts = [t for is_link, t in run if not is_link]
-        links = [t for is_link, t in run if is_link and t]
+        texts = [t for is_link, t, _g in run if not is_link]
+        links = [(g, t) for is_link, t, g in run if is_link and t]
         if links and not _norm("".join(texts)):
-            out.append(_LinkRun("\n".join("- " + _norm(t) for t in links)))
+            for grouped, part in groupby(links, key=lambda x: x[0]):
+                block = _LinkRun("\n".join("- " + _norm(t) for _g, t in part))
+                block.grouped = grouped
+                out.append(block)
         else:
-            para = _norm(_join(t for _, t in run))
+            para = _norm(_join(t for _l, t, _g in run))
             if para:
                 out.append(para)
         run.clear()
@@ -394,11 +401,11 @@ def _blocks(node: Node, allowed, out: List[str]) -> None:
         elif _is_control(c):
             flush()
         elif _is_link(c):
-            run.append((True, _link_md(c, allowed)))
+            run.append((True, _link_md(c, allowed), False))
         elif _is_inline_text(c) and not c.children:
-            run.append((False, c.name))
+            run.append((False, c.name, False))
         elif _is_inline_group(c, allowed):
-            run.extend(_pieces(c, allowed))
+            run.extend((is_link, t, True) for is_link, t in _pieces(c, allowed))
         elif _is_table(c):
             flush()
             t = _table(c, allowed)
@@ -417,16 +424,20 @@ def _blocks(node: Node, allowed, out: List[str]) -> None:
 
 
 def _title_sources(blocks: List[str]) -> List[str]:
-    """The trailing links-only blocks as one numbered list under a sources heading (see module doc)."""
-    i = len(blocks)
-    while i and isinstance(blocks[i - 1], _LinkRun):
-        i -= 1
+    """The trailing source links as one numbered list under a sources heading (see module doc)."""
+    last = blocks[-1] if blocks else None
+    if not isinstance(last, _LinkRun) or not (last.grouped or "\n" in last):
+        return blocks
+    i = len(blocks) - 1
+    while i and isinstance(blocks[i - 1], _LinkRun) and blocks[i - 1].grouped and "\n" in blocks[i - 1]:
+        i -= 1   # used and unused sources are two such groups
     body = blocks[:i]
     # a report without any heading stays without one: structural_check and the quality gate must still see that
-    if i == len(blocks) or not any(_HEADING_LINE.match(b) for b in body):
+    if not any(_HEADING_LINE.match(b) for b in body):
         return blocks
     links = "\n".join(blocks[i:]).split("\n")
-    if not any(_SOURCES_HEADING.match(b) for b in body):
+    top = [b for b in body if re.match(r"#{1,2} ", b)]
+    if not _HEADING_LINE.match(body[-1]) and not (top and _SOURCES_HEADING.match(top[-1])):
         body.append("## 참고 출처 (Sources)")
     return body + ["\n".join("%d. %s" % (n, t[2:]) for n, t in enumerate(links, 1))]
 

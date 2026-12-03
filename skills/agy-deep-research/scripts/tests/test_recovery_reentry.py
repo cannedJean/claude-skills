@@ -1,8 +1,8 @@
 import sandbox  # noqa: F401  (must stay the first import: blocks real-app access)
 # test_recovery_reentry.py - after the reload of steps.recover_conversation:
-# B1: a 취소 is clicked only when it is a running plan countdown (the newest card, its plan_start enabled, no user turn,
-#     research status or thought title after it); a running research is never cancelled.
-# B3: an earlier research's open report panel or a visible stop_response never hides such a countdown.
+# B1: a 취소 is clicked only when it is a running plan countdown (the newest card, its plan_start enabled, no user turn
+#     after it); a running research is never cancelled.
+# B3: an earlier research's open report panel (recognised or not) or a visible stop_response never hides a countdown.
 # B2: one failed read or act while the page is being replaced never ends the recovery on the new-chat page.
 import os
 import sys
@@ -127,6 +127,26 @@ class CountdownBesideAnEarlierResearchTests(unittest.TestCase):
         ok, tree = recover(self.spec())
         self.assertEqual(acts(tree).count(CLICK), 1)
         self.assertIs(ok, True)
+
+    def test_countdown_is_cancelled_beside_a_report_panel_that_is_not_recognised(self):
+        def second_h1(st):
+            find(st, "rep_body2")["children"].append(
+                {"id": "rep_h1b", "ct": "Text", "name": "부록", "role": "heading", "heading": 1})
+
+        def no_controls(st):
+            for parent in ("report_panel", "rep_body2"):
+                node = find(st, parent)
+                node["children"] = [c for c in node["children"] if c["id"] not in ("rep_toc", "rep_share", "rep_sources")]
+
+        for variant in (second_h1, no_controls):
+            for takes_effect in (True, False):
+                with self.subTest(variant=variant.__name__, takes_effect=takes_effect):
+                    spec = self.spec(takes_effect=takes_effect)
+                    for name in ("counting", "quiet"):
+                        variant(spec["states"][name])
+                    ok, tree = recover(spec)
+                    self.assertEqual(acts(tree).count(CLICK), 1)
+                    self.assertIs(ok, takes_effect)
 
     def test_countdown_that_stays_is_never_a_successful_recovery(self):
         for stop in (False, True):

@@ -98,8 +98,8 @@ Rules (spec section 11, Task 8 rulings):
   return link is visible in the bound document now: app menu `보기 -> 새로고침` -> exactly the fresh-chat URL ->
   sidebar opened if closed -> the return link matched by URL value only (retried RETURN_LINK_WAIT_S) -> re-bind to
   exactly the job URL (else CONVERSATION_MISMATCH) -> a running countdown cancelled at once (`취소` of the newest
-  plan-control turn with an enabled start and no user turn, research status or thought title after it, whatever report
-  panel or stop_response shows; no other `취소` is ever pressed; still there at the end: False) -> sidebar closed again.
+  plan-control turn with an enabled start and no user turn after it, whatever titles, statuses, report panel or
+  stop_response show; no other `취소` is ever pressed; still there at the end: False) -> sidebar closed again.
   False (never a BackendError) when a step of it cannot be done.
 - extract_report (spec 11-10, 23.3): reads only. Re-binds the job URL exactly, re-checks the completion combination
   in that snapshot, then report_md (find_report_root on the allow-list, to_markdown, report_stats, structural_check);
@@ -1687,9 +1687,9 @@ def _reload_and_return(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
 
 def _running_countdown(ctx: LocatorContext) -> Optional[Tuple[str, Node]]:
     """(turn id, its 취소) of the plan countdown that runs now: the newest plan-control turn, its single plan_start
-    enabled, with no user turn, research status or thought title after it. An open report panel (an earlier research's)
-    and a visible stop_response say nothing about this card (measured 2026-12-03: a running research's card has its
-    start disabled). Any other 취소 may belong to the running research and is never clicked."""
+    enabled, with no user turn after it. Titles, statuses, report panels (an earlier research's) and a visible
+    stop_response say nothing about this card (measured 2026-12-03: a running research's card has its start disabled and
+    the page holds no 취소). Any other 취소 may belong to the running research and is never clicked."""
     controls = _control_turns(ctx)
     if not controls:
         return None
@@ -1697,8 +1697,7 @@ def _running_countdown(ctx: LocatorContext) -> Optional[Tuple[str, Node]]:
     starts, cancel = _find_in(card, ctx, "plan_start"), _find_in(card, ctx, "plan_cancel_countdown")
     if not cancel or len(starts) != 1 or not starts[0].enabled:
         return None
-    sigs = _signals(ctx)
-    if _user_query_after(ctx, card) or sigs.statuses or sigs.titles:
+    if _user_query_after(ctx, card):
         return None
     return card.id, cancel[0]
 
