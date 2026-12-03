@@ -1,7 +1,8 @@
 import sandbox  # noqa: F401  (must stay the first import: blocks real-app access)
 # test_recovery_reentry.py - after the reload of steps.recover_conversation:
-# B1: a 취소 is clicked only when it is a running plan countdown (the newest card, its plan_start enabled, no research
-#     signal); a running research is never cancelled.
+# B1: a 취소 is clicked only when it is a running plan countdown (the newest card, its plan_start enabled, no user turn,
+#     research status or thought title after it); a running research is never cancelled.
+# B3: an earlier research's open report panel or a visible stop_response never hides such a countdown.
 # B2: one failed read or act while the page is being replaced never ends the recovery on the new-chat page.
 import os
 import sys
@@ -13,7 +14,7 @@ sys.path.insert(0, HERE)
 
 import run_deep_research as rdr  # noqa: E402
 import steps  # noqa: E402
-from test_driver_research import find, rcfg, recovery_spec  # noqa: E402
+from test_driver_research import add_state, find, newer_card_running, rcfg, recovery_spec  # noqa: E402
 from test_steps_research import BOUND, Clock, TimelineTree, acts, locs  # noqa: E402
 from test_surface_stop_paths import with_crash  # noqa: E402
 
@@ -87,6 +88,65 @@ class RunningResearchIsNeverCancelledTests(unittest.TestCase):
         find(spec["states"]["card"], "c1_bar")["children"].append(dict(CANCEL))
         _ok, tree = recover(spec)
         self.assertNotIn(CLICK, acts(tree))
+
+
+STOP = {"id": "b_stop", "ct": "Button", "name": "대답 생성 중지", "patterns": ["invoke"]}
+
+
+class CountdownBesideAnEarlierResearchTests(unittest.TestCase):
+    """The re-entered page: an earlier research's report panel is open and a newer plan card counts down."""
+
+    def spec(self, start_enabled=True, stop=False, takes_effect=True):
+        spec = recovery_spec()
+        timeline = spec["timeline"]
+        newer_card_running(spec)                    # complete_chip (report panel open) + turn_c2, its start disabled
+        spec["state"], spec["timeline"] = "r06", timeline     # the helper changes both
+
+        def card(cancel):
+            def mutate(st):
+                conv = find(st, "conv")
+                conv["children"] = [c for c in conv["children"] if c["id"] != "turn_r3"]   # no research status
+                find(st, "plan2_start")["enabled"] = start_enabled
+                composer = find(st, "composer")
+                composer["children"] = [c for c in composer["children"] if c["id"] != "b_stop"]
+                if stop:
+                    composer["children"].append(dict(STOP))
+                if cancel:
+                    find(st, "turn_c2")["children"].append(dict(CANCEL))
+            return mutate
+        add_state(spec, "counting", "newer", card(True))
+        add_state(spec, "quiet", "newer", card(False))
+        for t in spec["transitions"]:
+            if t["from"] == "fresh_links":
+                t["to"] = "counting"
+        if takes_effect:
+            spec["transitions"].append({"from": "counting", "on": list(CLICK), "to": "quiet"})
+        return spec
+
+    def test_countdown_is_cancelled_while_an_earlier_report_panel_is_open(self):
+        ok, tree = recover(self.spec())
+        self.assertEqual(acts(tree).count(CLICK), 1)
+        self.assertIs(ok, True)
+
+    def test_countdown_that_stays_is_never_a_successful_recovery(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                ok, tree = recover(self.spec(stop=stop, takes_effect=False))
+                self.assertIs(ok, False)
+                self.assertEqual(acts(tree).count(CLICK), 1)
+
+    def test_countdown_is_cancelled_while_stop_response_shows(self):
+        ok, tree = recover(self.spec(stop=True))
+        self.assertEqual(acts(tree).count(CLICK), 1)
+        self.assertNotIn(("act", "b_stop", "invoke"), acts(tree))
+        self.assertIs(ok, True)
+
+    def test_a_running_research_with_a_disabled_start_is_never_cancelled(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                ok, tree = recover(self.spec(start_enabled=False, stop=stop))
+                self.assertNotIn(CLICK, acts(tree))
+                self.assertIs(ok, True)
 
 
 class TransientErrorsAfterTheReloadTests(unittest.TestCase):
