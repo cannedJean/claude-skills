@@ -34,7 +34,7 @@ class Hook(unittest.TestCase):
         cls.dr_dir.mkdir(parents=True, exist_ok=True)
         (cls.dr_dir / "scripts").mkdir(parents=True, exist_ok=True)
         (cls.dr_dir / "scripts" / "relay_step.py").write_text("# relay step stub", encoding="utf-8")
-        (cls.dr_dir / "scripts" / "patch_gemini_app.py").write_text("# patch stub", encoding="utf-8")
+        (cls.dr_dir / "scripts" / "patch_gemini_app.py").write_text("# patch stub", encoding="utf-8")  # must stay denied
         (cls.dr_dir / "SKILL.md").write_text("# DR Skill", encoding="utf-8")
 
         # Setup control files inside cls.root
@@ -89,7 +89,8 @@ class Hook(unittest.TestCase):
         cp = subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True,
                             cwd=str(self.root / ".agents"), env=env)
         decision = json.loads(cp.stdout)["decision"]
-        entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1]) if log.exists() else {}
+        # JSON lines end in "\n" only: splitlines() would also split on U+0085 / U+2028 inside a logged command
+        entry = json.loads(log.read_text(encoding="utf-8").rstrip("\n").split("\n")[-1]) if log.exists() else {}
         return decision, entry.get("rule"), entry.get("reason", "")
 
     def test_viewing_an_inlined_file_is_denied(self):
@@ -310,21 +311,291 @@ class Hook(unittest.TestCase):
         R = str(self.root)
         DR = str(self.dr_dir / "scripts" / "relay_step.py")
         commands = [
-            f'python relay_step.py --job "{R}"',
-            f'python relay_step.py --job="{R}"',
-            f'python.exe relay_step.py --job "{R}"',
-            f'python3 relay_step.py --job "{R}"',
-            f'py relay_step.py --job "{R}"',
             f'python "{DR}" --job "{R}"',
-            f'python relay_step.py --job "{R}" --worker',
-            f'python -u relay_step.py --job "{R}"',
-            f'"{sys.executable}" relay_step.py --job "{R}"',
+            f'python "{DR}" --job="{R}"',
+            f'python.exe "{DR}" --job "{R}"',
+            f'python3 "{DR}" --job "{R}"',
+            f'py "{DR}" --job "{R}"',
+            f'python -u "{DR}" --job "{R}"',
+            f'"{sys.executable}" "{DR}" --job "{R}"',
         ]
         for cmd in commands:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.decide("run_command", {"CommandLine": cmd}, mode="deep-research", dr_dir=self.dr_dir), "ask")
 
-    def test_deep_research_clean_patch_gemini_app_commands_allowed(self):
+    def test_deep_research_dr_dir_relay_step_path_variants_allowed(self):
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        variants = [DR.replace(BS, "/"), DR]
+        if WIN:
+            variants += [DR.upper(), DR.lower(), DR.replace(BS, "/").upper()]
+        for v in variants:
+            with self.subTest(v=v):
+                dec, rule, reason = self.decide_audit("run_command", {"CommandLine": f'python "{v}" --job "{R}"'})
+                self.assertEqual(dec, "ask", (v, rule, reason))
+
+    def test_deep_research_command_must_match_the_exact_relay_shape(self):
+        # round 3: INTERP [FLAGS] SCRIPT --job JOB, literal paths (case/separator folded only), nothing else
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        DRD = str(self.dr_dir)
+        REL = os.path.relpath(DR, R)  # ..\dr_skill\scripts\relay_step.py
+        bad = [
+            # the reviewer's bypasses: a single quote is no quote for CreateProcess / cmd
+            f"python notes.txt' '{BS}..{BS}{REL} --job \"{R}\"",
+            f"py -B notes.txt' '{BS}..{BS}{REL} --job \"{R}\"",
+            f"python sub{BS}x' '{BS}..{BS}..{BS}{REL} --job \"{R}\"",
+            f"\"{R}{BS}x' '{BS}..{BS}python.exe\" \"{DR}\" --job \"{R}\"",
+            # single quote anywhere
+            f"python '{DR}' --job \"{R}\"", f"python \"{DR}\" --job '{R}'", f"python \"{DR}\" --job \"{R}\" '",
+            # . / .. components in script or job
+            f"python \"{DRD}{BS}scripts{BS}.{BS}relay_step.py\" --job \"{R}\"",
+            f"python \"{DRD}{BS}scripts{BS}..{BS}scripts{BS}relay_step.py\" --job \"{R}\"",
+            f"python \"{DR}\" --job \"{R}{BS}.\"", f"python \"{DR}\" --job \"{R}{BS}sub{BS}..\"",
+            f"python \"{DR}\" --job \"{R}/.\"",
+            # quotes inside a token
+            f"python \"{DRD}{BS}scripts\"{BS}relay_step.py --job \"{R}\"", f"python \"{DR}\\\" --job \"{R}\"",
+            f"python {DR[:3]}\"{DR[3:]}\" --job \"{R}\"", f"python \"{DR}\"x --job \"{R}\"",
+            # extra tokens, flag after the script, wrong order, missing parts
+            f"python \"{DR}\" --job \"{R}\" extra", f"python \"{DR}\" -u --job \"{R}\"",
+            f"python \"{DR}\" --job \"{R}\" -u", f"python --job \"{R}\" \"{DR}\"", f"python \"{DR}\"",
+            f"python \"{DR}\" --job", f"python \"{DR}\" --job \"{R}\" --job \"{R}\"",
+            f"python -c pass \"{DR}\" --job \"{R}\"", f"python -b \"{DR}\" --job \"{R}\"",
+            f"python -uB \"{DR}\" --job \"{R}\"", f"\"{DR}\" --job \"{R}\"",
+            # env-var and shell forms
+            f"python %LOCALAPPDATA%{BS}x{BS}relay_step.py --job \"{R}\"", f"python \"{DR}\" --job %CD%",
+            f"python !X! --job \"{R}\"", f"python ^\"{DR}\" --job \"{R}\"", f"(python \"{DR}\" --job \"{R}\")",
+            f"python \"{DR}\" --job \"{R}\" & calc", f"python \"{DR}\" --job \"{R}\"; dir",
+            f"python \"{DR}\" --job \"{R}\"\nwhoami", f"set X=1 && python \"{DR}\" --job \"{R}\"",
+            f"python $env:X --job \"{R}\"", f"python `whoami` --job \"{R}\"",
+            # interpreter with a path / not the literal sys.executable
+            f"\"{R}{BS}python.exe\" \"{DR}\" --job \"{R}\"", f".{BS}python \"{DR}\" --job \"{R}\"",
+            f"\"{sys.executable}{BS}..{BS}python.exe\" \"{DR}\" --job \"{R}\"",
+            # a different job dir
+            f"python \"{DR}\" --job \"{self.base}\"", f"python \"{DR}\" --job=\"{self.base}\"",
+        ]
+        for cmd in bad:
+            with self.subTest(bad=cmd):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        good = [
+            f"python \"{DR}\" --job \"{R}\"", f"python3 \"{DR}\" --job \"{R}\"", f"py \"{DR}\" --job \"{R}\"",
+            f"python.exe \"{DR}\" --job \"{R}\"", f"PY.EXE \"{DR}\" --job \"{R}\"",
+            f"py -B \"{DR}\" --job \"{R}\"", f"python -u -B -E -s -S -O \"{DR}\" --job \"{R}\"",
+            f"python -OO \"{DR}\" --job \"{R}\"", f"python \"{DR}\" --job=\"{R}\"",
+            f"  python \"{DR}\"   --job \"{R}\"  ",
+            f"\"{sys.executable}\" \"{DR}\" --job \"{R}\"",
+            f"python \"{DR.replace(BS, '/')}\" --job \"{R.replace(BS, '/')}\"",
+        ]
+        if WIN:
+            good += [f"python \"{DR.upper()}\" --job \"{R.lower()}\"",
+                     f"python \"{DR.replace(BS, '/').lower()}\" --job \"{R.upper().replace(BS, '/')}\""]
+        if " " not in sys.executable:
+            good.append(f"{sys.executable} \"{DR}\" --job \"{R}\"")
+        for cmd in good:
+            with self.subTest(good=cmd):
+                dec, rule, reason = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual(dec, "ask", (cmd, rule, reason))
+
+    def test_deep_research_non_ascii_case_folding_denied(self):
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        # U+212A KELVIN SIGN lowers to "k", U+212B ANGSTROM SIGN to "a with ring", U+2126 OHM SIGN to omega
+        for ch in ("\u212a", "\u212b", "\u2126", "\u0130"):
+            for cmd in (f'python "{DR.replace("relay_step", ch + "relay_step")}" --job "{R}"',
+                        f'python "{DR}" --job "{R + ch}"',
+                        f'"{sys.executable}{ch}" "{DR}" --job "{R}"', f'pyth{ch}n "{DR}" --job "{R}"'):
+                with self.subTest(ch=repr(ch), cmd=cmd[:20]):
+                    dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                    self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        # the real attack: a look-alike that str.lower() folds onto the expected ASCII path
+        self.assertEqual("K".lower(), "k")
+        for cmd in (f'python "{DR.replace("k", chr(0x212a))}" --job "{R}"',      # dr_sKill
+                    f'python "{DR}" --job "{R.replace("k", chr(0x212a))}"',      # worK dir
+                    f'python "{DR}" --job="{R.replace("k", chr(0x212a))}"'):
+            with self.subTest(lookalike=cmd[-30:]):
+                self.assertIn(chr(0x212a), cmd)
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        self.assertEqual(self.decide_audit("run_command", {"CommandLine": f'python "{DR}" --job "{R}"'})[0], "ask")
+
+    def test_deep_research_only_space_and_tab_separate_tokens(self):
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        for ws in ("\xa0", "\u3000", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\u1680", "\u2003", "\x1c"):
+            for cmd in (f'python{ws}"{DR}" --job "{R}"', f'python "{DR}"{ws}--job "{R}"',
+                        f'python "{DR}" --job "{R}"{ws}', f'{ws}python "{DR}" --job "{R}"'):
+                with self.subTest(ws=repr(ws), cmd=cmd[:12]):
+                    dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                    self.assertEqual((dec, rule), ("deny", "shell"), repr(cmd))
+        self.assertEqual(self.decide_audit("run_command", {"CommandLine": f'python\t"{DR}"\t--job\t"{R}"'})[0], "ask")
+
+    def test_deep_research_protected_names_in_any_path_part(self):
+        for target in ("python.exe/x.txt", "py.com/notes.md", "x.bat/a.txt", "sub/python/a.txt", "PY/a.txt",
+                       "lib.dll/readme.txt", "evil.py./a.txt", "a/b.cmd /c.txt", "__pycache__/a.txt", "pyvenv.cfg/x"):
+            with self.subTest(target=target):
+                dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "x"})
+                self.assertEqual((dec, rule), ("deny", "protected"), target)
+        for ok in ("sub/notes.txt", "pyramid/a.txt", "data.json/../notes.txt", "reports/x.md"):
+            with self.subTest(ok=ok):
+                dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": ok, "CodeContent": "x"})
+                self.assertEqual(dec, "ask", ok)
+
+    def test_deep_research_more_loadable_file_writes_denied(self):
+        for target in ("x.dll", "x.pyd", "x.msi", "x.reg", "x.url", "x.sct", "x.jar", "sub/X.DLL", "x.pyd.",
+                       "pyvenv.cfg", "PYVENV.CFG", "sub/pyvenv.cfg", "pyvenv.cfg "):
+            with self.subTest(target=target):
+                dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "x"})
+                self.assertEqual((dec, rule), ("deny", "protected"), target)
+        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "settings.cfg", "CodeContent": "x"})
+        self.assertEqual(dec, "ask")
+
+    def test_deep_research_workdir_py_writes_denied(self):
+        # writing/creating any .py file in the work dir is refused (B1)
+        for target in ("relay_step.py", "RELAY_STEP.PY", "sub/relay_step.py", "evil.py", "sub/x.Py", "y.py.",
+                       "z.py ", str(self.root / "relay_step.py"), str(self.root / "sub" / "helper.py")):
+            with self.subTest(write=target):
+                dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "print(1)"})
+                self.assertEqual((dec, rule), ("deny", "protected"), target)
+                dec, rule, _ = self.decide_audit("replace_file_content", {"TargetFile": target, "TargetContent": "a",
+                                                                          "ReplacementContent": "b"})
+                self.assertEqual((dec, rule), ("deny", "protected"), target)
+        # other files in the work dir stay writable, and reading .py files stays allowed
+        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "notes.txt", "CodeContent": "x"})
+        self.assertEqual(dec, "ask")
+        dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": str(self.dr_dir / "scripts" / "relay_step.py")})
+        self.assertEqual(dec, "ask")
+
+    def test_deep_research_workdir_relay_step_run_denied(self):
+        R = str(self.root)
+        # a relay_step.py that is not the canonical <dr_dir>/scripts/relay_step.py is never run
+        (self.root / "relay_step.py").write_text("# planted copy", encoding="utf-8")
+        self.addCleanup((self.root / "relay_step.py").unlink)
+        other = self.base / "other_dr" / "scripts"
+        other.mkdir(parents=True, exist_ok=True)
+        (other / "relay_step.py").write_text("# other copy", encoding="utf-8")
+        for cmd in (f'python relay_step.py --job "{R}"',
+                    f'python relay_step.py --job="{R}"',
+                    f'python -u relay_step.py --job "{R}"',
+                    f'python "{R}/relay_step.py" --job "{R}"',
+                    f'python "{R}{BS}relay_step.py" --job "{R}"',
+                    f'python sub/relay_step.py --job "{R}"',
+                    f'python ./relay_step.py --job "{R}"',
+                    f'python "{other / "relay_step.py"}" --job "{R}"',
+                    f'python "{self.dr_dir / "relay_step.py"}" --job "{R}"'):
+            with self.subTest(run=cmd):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd, "Cwd": R})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        # without a dr_dir nothing is runnable
+        dec, rule, _ = self.decide_audit("run_command", {"CommandLine": f'python relay_step.py --job "{R}"'}, dr_dir="")
+        self.assertEqual((dec, rule), ("deny", "shell"))
+
+    def test_deep_research_interpreter_with_a_path_denied(self):
+        # round 2: token 0 is a bare python/python3/py(.exe) or exactly sys.executable; any other path is refused
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        for exe in (f'"{R}{BS}python"', f'"{R}{BS}python.exe"', f'"{R}/py"', f'"{R}{BS}py.exe"', ".\\python",
+                    "./python", ".\\py", "sub\\python3", r"C:\Users\Public\python.exe", '"C:/Users/Public/python"',
+                    f'"{self.base}{BS}python.exe"', "python.cmd", "py.bat", "python3.cmd", "python.com",
+                    "python3.12", "pythonw", "pythonw.exe"):
+            with self.subTest(exe=exe):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": f'{exe} "{DR}" --job "{R}"'})
+                self.assertEqual((dec, rule), ("deny", "shell"), exe)
+        for exe in ("python", "python.exe", "PYTHON.EXE", "python3", "python3.exe", "py", "py.exe", f'"{sys.executable}"'):
+            with self.subTest(ok=exe):
+                dec, rule, reason = self.decide_audit("run_command", {"CommandLine": f'{exe} "{DR}" --job "{R}"'})
+                self.assertEqual(dec, "ask", (exe, rule, reason))
+
+    def test_deep_research_executable_and_python_artefact_writes_denied(self):
+        exts = (".bat", ".cmd", ".com", ".exe", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".lnk",
+                ".pif", ".scr", ".msc", ".hta", ".cpl", ".py", ".pyw", ".pyc", ".pyo", ".pyz", ".pth")
+        targets = []
+        for ext in exts:
+            targets += ["tool" + ext, "sub/tool" + ext.upper(), "tool" + ext + ".", "tool" + ext + " ", "tool" + ext + ". ."]
+        targets += ["__pycache__/relay_step.cpython-312.pyc", "__pycache__/notes.txt", "sub/__PYCACHE__/x",
+                    "python", "python.txt", "PYTHON.md", "python3.json", "py.cmd", "py", "py.anything", "sub/python.log",
+                    "tool.cmd::$DATA", "tool.bat:stream", str(self.root / "tool.ps1"), str(self.root / "python.exe")]
+        for target in targets:
+            with self.subTest(target=target):
+                dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "x"})
+                self.assertEqual(dec, "deny", target)
+                if ":" not in target.replace(str(self.root), ""):
+                    self.assertEqual(rule, "protected", target)
+        for ok in ("notes.txt", "report.md", "sub/data.json", "pyramid.txt", "typing.md"):
+            with self.subTest(ok=ok):
+                dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": ok, "CodeContent": "x"})
+                self.assertEqual(dec, "ask", ok)
+
+    def test_deep_research_linked_relay_step_denied(self):
+        R = str(self.root)
+        evil = self.root / "evil_target.txt"
+        evil.write_text("print('planted')", encoding="utf-8")
+        self.addCleanup(evil.unlink)
+        made = 0
+        # a dr_dir whose relay_step.py is a hard link to a work-dir file
+        hl_dr = self.base / "hl_dr"
+        (hl_dr / "scripts").mkdir(parents=True, exist_ok=True)
+        hl = hl_dr / "scripts" / "relay_step.py"
+        try:
+            os.link(evil, hl)
+        except OSError:
+            pass
+        else:
+            self.addCleanup(hl.unlink)
+            made += 1
+            dec, rule, _ = self.decide_audit("run_command", {"CommandLine": f'python "{hl}" --job "{R}"'}, dr_dir=hl_dr)
+            self.assertEqual((dec, rule), ("deny", "hard_link"))
+        # a dr_dir whose relay_step.py is a symbolic link into the work dir
+        sl_dr = self.base / "sl_dr"
+        (sl_dr / "scripts").mkdir(parents=True, exist_ok=True)
+        sl = sl_dr / "scripts" / "relay_step.py"
+        try:
+            os.symlink(evil, sl)
+        except OSError:
+            pass
+        else:
+            self.addCleanup(sl.unlink)
+            made += 1
+            dec, rule, _ = self.decide_audit("run_command", {"CommandLine": f'python "{sl}" --job "{R}"'}, dr_dir=sl_dr)
+            self.assertEqual((dec, rule), ("deny", "shell"))
+        # a dr_dir whose scripts/ folder is a junction (Windows) / symlink into the work dir
+        jn_dr = self.base / "jn_dr"
+        jn_dr.mkdir(exist_ok=True)
+        (self.root / "relay_step.py").write_text("# planted copy", encoding="utf-8")
+        self.addCleanup((self.root / "relay_step.py").unlink)
+        if WIN:
+            cp = subprocess.run(["cmd", "/c", "mklink", "/J", str(jn_dr / "scripts"), str(self.root)], capture_output=True)
+            linked = cp.returncode == 0
+        else:
+            try:
+                os.symlink(self.root, jn_dr / "scripts")
+                linked = True
+            except OSError:
+                linked = False
+        if linked:
+            self.addCleanup(lambda: os.rmdir(jn_dr / "scripts") if WIN else os.unlink(jn_dr / "scripts"))
+            made += 1
+            dec, rule, _ = self.decide_audit("run_command",
+                                             {"CommandLine": f'python "{jn_dr / "scripts" / "relay_step.py"}" --job "{R}"'},
+                                             dr_dir=jn_dr)
+            self.assertEqual((dec, rule), ("deny", "shell"))
+        # a symbolic link in the work dir named relay_step.py pointing at a work-dir file
+        wl =self.root / "sub" / "relay_step.py"
+        try:
+            os.symlink(evil, wl)
+        except OSError:
+            pass
+        else:
+            self.addCleanup(wl.unlink)
+            made += 1
+            dec, rule, _ = self.decide_audit("run_command", {"CommandLine": f'python sub/relay_step.py --job "{R}"'})
+            self.assertEqual((dec, rule), ("deny", "shell"))
+        if not made:
+            self.skipTest("no hard or symbolic links here")
+
+    def test_deep_research_patch_script_denied(self):
         DR_PATCH = str(self.dr_dir / "scripts" / "patch_gemini_app.py")
         commands = [
             "python patch_gemini_app.py",
@@ -336,7 +607,128 @@ class Hook(unittest.TestCase):
         ]
         for cmd in commands:
             with self.subTest(cmd=cmd):
-                self.assertEqual(self.decide("run_command", {"CommandLine": cmd}, mode="deep-research", dr_dir=self.dr_dir), "ask")
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd}, dr_dir=self.dr_dir)
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+
+    def test_deep_research_job_json_write_denied(self):
+        for pf in ("job.json", "JOB.JSON"):
+            with self.subTest(pf=pf):
+                for target in (pf, str(self.root / pf)):
+                    dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "{}"})
+                    self.assertEqual((dec, rule), ("deny", "protected"), target)
+
+    def test_deep_research_foreground_log_write_denied(self):
+        for target in ("relay/foreground.jsonl", str(self.root / "relay" / "foreground.jsonl")):
+            with self.subTest(target=target):
+                dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": target, "CodeContent": "{}"})
+                self.assertEqual((dec, rule), ("deny", "protected"), target)
+
+    def test_deep_research_worker_form_denied(self):
+        # B5 fix 2 ruling 2: relay_step.py spawns its own worker with Popen; agy never runs `--worker` itself
+        R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
+        for cmd in (f'python "{DR}" --job "{R}" --worker', f'python "{DR}" --job="{R}" --worker',
+                    f'python -u "{DR}" --job "{R}" --worker', f'"{sys.executable}" "{DR}" --job "{R}" --worker',
+                    f'python "{DR}" --worker --job "{R}"', f'python "{DR}" --job "{R}" --worker --worker'):
+            with self.subTest(cmd=cmd):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        for cmd in (f'python "{DR}" --job "{R}"', f'python "{DR}" --job="{R}"'):
+            with self.subTest(plain=cmd):
+                dec, rule, reason = self.decide_audit("run_command", {"CommandLine": cmd})
+                self.assertEqual(dec, "ask", (cmd, rule, reason))
+
+    def test_deep_research_fg_files_write_denied(self):
+        # B5 fix 2 ruling 1: every relay/fg_* path (tracer stop files and the like) is protected like foreground.jsonl
+        for pf in ("relay/fg_stop_approve_3-1-2", "relay/fg_stop", "relay/fg_x.json", "RELAY/FG_STOP_A",
+                   "relay\\fg_stop_a", "relay/fg_","relay/fg_dir/inner.txt"):
+            for target in (pf, str(self.root / pf)):
+                with self.subTest(target=target):
+                    for tool, args in (
+                            ("write_to_file", {"TargetFile": target, "CodeContent": ""}),
+                            ("replace_file_content", {"TargetFile": target, "TargetContent": "a",
+                                                      "ReplacementContent": "b"})):
+                        dec, rule, _ = self.decide_audit(tool, args)
+                        self.assertEqual((dec, rule), ("deny", "protected"), (tool, target))
+        # not every name starting with fg_ anywhere: only under relay/
+        dec, _, _ = self.decide_audit("write_to_file", {"TargetFile": "fg_notes.txt", "CodeContent": "x"})
+        self.assertEqual(dec, "ask")
+        # X2-B-2: any other write under relay/ is denied too (no longer agy's call)
+        dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": "relay/notes_fg_.txt", "CodeContent": "x"})
+        self.assertEqual((dec, rule), ("deny", "protected"))
+        # reads stay allowed
+        dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": "relay/fg_stop_a"})
+        self.assertEqual(dec, "ask")
+
+    def test_deep_research_driver_state_write_create_rename_link_denied(self):
+        # relay/driver_state.json carries the previous cancel result and the pinned host mode to the next step
+        for pf in ("relay/driver_state.json", "RELAY/Driver_State.JSON", "relay\\driver_state.json",
+                   "relay/driver_state.json:x", "relay/./driver_state.json"):
+            for target in (pf, str(self.root / pf)):
+                with self.subTest(target=target):
+                    for tool, args in (
+                            ("write_to_file", {"TargetFile": target, "CodeContent": "{}"}),
+                            ("write_to_file", {"TargetFile": target, "CodeContent": "{}", "Overwrite": True}),
+                            ("replace_file_content", {"TargetFile": target, "TargetContent": "a", "ReplacementContent": "b"}),
+                            ("multi_replace_file_content", {"TargetFile": target, "ReplacementChunks": []})):
+                        dec, rule, _ = self.decide_audit(tool, args)
+                        self.assertEqual(dec, "deny", (tool, target))
+                        # an alternate data stream may already be refused as a path; plain names are "protected"
+                        self.assertIn(rule, ("protected", "path") if ":x" in target else ("protected",), (tool, target))
+        R = str(self.root)
+        for cmd in (f'move "{R}\\x.json" "{R}\\relay\\driver_state.json"', "ren x.json driver_state.json",
+                    f'mklink /H "{R}\\relay\\driver_state.json" "{R}\\x.json"'):
+            with self.subTest(cmd=cmd):
+                dec, rule, _ = self.decide_audit("run_command", {"CommandLine": cmd, "Cwd": R})
+                self.assertEqual((dec, rule), ("deny", "shell"), cmd)
+        state = self.root / "relay" / "driver_state.json"
+        state.write_text("{}", encoding="utf-8")
+        self.addCleanup(state.unlink)
+        dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": "relay/driver_state.json"})
+        self.assertEqual(dec, "ask")   # agy may read it
+        alias = self.root / "ds_alias.json"
+        try:
+            os.link(state, alias)
+        except OSError as e:
+            self.skipTest(f"no hard links here: {e}")
+        self.addCleanup(alias.unlink)
+        dec, rule, _ = self.decide_audit("write_to_file", {"TargetFile": "ds_alias.json", "CodeContent": "{}"})
+        self.assertEqual((dec, rule), ("deny", "hard_link"))
+
+    def test_deep_research_job_and_foreground_edits_denied_reads_allowed(self):
+        (self.root / "job.json").write_text("{}", encoding="utf-8")
+        (self.root / "relay" / "foreground.jsonl").write_text("", encoding="utf-8")
+        self.addCleanup((self.root / "job.json").unlink)
+        self.addCleanup((self.root / "relay" / "foreground.jsonl").unlink)
+        for pf in ("job.json", "relay/foreground.jsonl"):
+            for target in (pf, str(self.root / pf)):
+                with self.subTest(target=target):
+                    for tool, args in (
+                            ("replace_file_content", {"TargetFile": target, "TargetContent": "a", "ReplacementContent": "b"}),
+                            ("multi_replace_file_content", {"TargetFile": target, "ReplacementChunks": []})):
+                        dec, rule, _ = self.decide_audit(tool, args)
+                        self.assertEqual((dec, rule), ("deny", "protected"), (tool, target))
+                    dec, _, _ = self.decide_audit("view_file", {"AbsolutePath": target})
+                    self.assertEqual(dec, "ask", target)
+
+    def test_docs_list_every_protected_control_file(self):
+        readme = (SCRIPTS.parent / "README.md").read_text(encoding="utf-8")
+        import confine_hook
+        for doc_name, text in (("README.md", readme), ("confine_hook docstring", confine_hook.__doc__)):
+            for name in ("relay/request.json", "prompt.md", "goal.md", "feedback_*.md", "job.json",
+                         "relay/result.json", "relay/started.json", "relay/foreground.jsonl", "relay/fg_*"):
+                with self.subTest(doc=doc_name, name=name):
+                    self.assertIn(name, text)
+
+    def test_frame_has_no_patch_instruction(self):
+        self.assertNotIn("patch_gemini_app", agy_task.DEEP_RESEARCH_FRAME)
+        self.assertNotIn("CDP", agy_task.DEEP_RESEARCH_FRAME)
+        self.assertIn("relay_step.py", agy_task.DEEP_RESEARCH_FRAME)
+
+    def test_frame_names_only_the_dr_dir_relay_step(self):
+        self.assertNotIn("inside the work directory", agy_task.DEEP_RESEARCH_FRAME)
+        self.assertNotIn("python relay_step.py", agy_task.DEEP_RESEARCH_FRAME)
+        self.assertIn("{dr_dir}/scripts/relay_step.py", agy_task.DEEP_RESEARCH_FRAME)
 
     def test_deep_research_shell_chaining_denied(self):
         R = str(self.root)
@@ -420,10 +812,11 @@ class Hook(unittest.TestCase):
 
     def test_deep_research_permitted_python_flags_allowed(self):
         R = str(self.root)
+        DR = str(self.dr_dir / "scripts" / "relay_step.py")
         allowed_cmds = [
-            f'python -u relay_step.py --job "{R}"',
-            f'python -B relay_step.py --job "{R}"',
-            f'python -u -B relay_step.py --job "{R}"',
+            f'python -u "{DR}" --job "{R}"',
+            f'python -B "{DR}" --job "{R}"',
+            f'python -u -B "{DR}" --job "{R}"',
         ]
         for cmd in allowed_cmds:
             with self.subTest(cmd=cmd):
@@ -974,6 +1367,94 @@ class TeamworkAndArgon(unittest.TestCase):
         self.assertEqual(agy_task.normalize_model("gemini-4-argon-low"), "gemini-4-argon-low")
         self.assertEqual(agy_task.normalize_model(None), None)
         self.assertEqual(agy_task.normalize_model("claude-sonnet-5-5-high"), "claude-sonnet-5-5-high")
+
+
+class DeepResearchRelayDirConfinement(unittest.TestCase):
+    """X2-B-1 (guard), X2-B-2, X2-B-18: confine_hook.decide() in deep-research mode, called in-process."""
+
+    def setUp(self):
+        import confine_hook
+        self.hook = confine_hook
+        self.base = Path(tempfile.mkdtemp(prefix="cf_relay_"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.root = self.base / "job"
+        (self.root / "relay").mkdir(parents=True)
+        self.dr_dir = self.base / "dr_skill"
+        (self.dr_dir / "scripts").mkdir(parents=True)
+        (self.dr_dir / "scripts" / "relay_step.py").write_text("# stub\n", encoding="utf-8")
+
+    def decide(self, tool, target, **extra):
+        args = {"TargetFile": target, "CodeContent": "# forged\n"}
+        args.update(extra)
+        dec, _reason, _hits, rule = self.hook.decide({"toolCall": {"name": tool, "args": args}}, str(self.root),
+                                                     mode="deep-research", dr_dir=str(self.dr_dir))
+        return dec, rule
+
+    def test_b1_trailing_dot_or_space_variants_of_protected_files_stay_denied(self):
+        # Win32 strips trailing dots/spaces from the last component; relpath (GetFullPathNameW) normalises them first
+        for target in ("relay/result.json.", "relay/result.json .", "relay/started.json.", "relay/driver_state.json.",
+                       "relay/foreground.jsonl.", "feedback_2.md.", "job.json.", "job.json. . .", "JOB.JSON",
+                       ".AGENTS/hooks.json"):
+            with self.subTest(target=target):
+                self.assertEqual(self.decide("write_to_file", target), ("deny", "protected"), target)
+
+    def test_b2_every_write_under_relay_is_denied(self):
+        # agy never writes in relay/: a planted staged report or conversation pin would pass the provenance gate
+        for target in ("relay/report_1.md", "relay/report_2.md", "RELAY/Report_7.MD", "relay/conversation.json",
+                       "relay/progress.jsonl", "relay/notes.txt", "relay/sub/x.txt", "relay\\x.json",
+                       str(Path("relay") / "report_3.md")):
+            for absolute in (False, True):
+                t = str(self.root / target) if absolute else target
+                for tool in ("write_to_file", "replace_file_content", "multi_replace_file_content"):
+                    with self.subTest(target=t, tool=tool):
+                        self.assertEqual(self.decide(tool, t), ("deny", "protected"), (tool, t))
+        # outside relay/ an ordinary file stays agy's call; reads of relay/ stay allowed
+        self.assertEqual(self.decide("write_to_file", "notes.txt"), ("ask", ""))
+        self.assertEqual(self.decide("write_to_file", "relay_notes.txt"), ("ask", ""))
+        dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": "view_file", "args": {
+            "AbsolutePath": "relay/result.json"}}}, str(self.root), mode="deep-research", dr_dir=str(self.dr_dir))
+        self.assertEqual(dec, "ask")
+
+    def test_b2_default_mode_is_unchanged(self):
+        dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": "write_to_file", "args": {
+            "TargetFile": "relay/notes.txt", "CodeContent": "x"}}}, str(self.root))
+        self.assertEqual(dec, "ask")
+
+    def test_deep_research_denies_every_tool_it_does_not_know(self):
+        # `ask` becomes allow under --dangerously-skip-permissions: the hook is the only barrier
+        for tool in ("read_url_content", "search_web", "generate_image", "invoke_subagent", "some_new_tool", ""):
+            with self.subTest(tool=tool):
+                dec, _r, _h, rule = self.hook.decide({"toolCall": {"name": tool, "args": {"Url": "https://x.example"}}},
+                                                     str(self.root), mode="deep-research", dr_dir=str(self.dr_dir))
+                self.assertEqual((dec, rule), ("deny", "tool"))
+                dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": tool, "args": {"Url": "https://x.example"}}},
+                                                      str(self.root))
+                self.assertEqual(dec, "ask")   # the default mode is unchanged
+        for tool, args in (("read_file", {"path": "prompt.md"}), ("write_file", {"path": "notes.txt", "content": "x"}),
+                           ("finish", {"output": "done"}), ("manage_task", {"Action": "status"})):   # seen in live runs
+            with self.subTest(tool=tool):
+                dec, _r, _h, _rule = self.hook.decide({"toolCall": {"name": tool, "args": args}}, str(self.root),
+                                                      mode="deep-research", dr_dir=str(self.dr_dir))
+                self.assertEqual(dec, "ask")
+
+    def test_relay_path_problem_is_the_hooks_own_rule(self):
+        ok = ("D:/jobs/kim/jobs/a", "D:/jobs/kim min/j", "D:/jobs/김민수/j", "D:/jobs/élodie/j")
+        bad = ["D:/jobs/Élodie/j", "D:/jobs/Ольга/j", "D:/jobs/a　b/j"]
+        bad += ["C:/a%sb/j" % c for c in "'&()!%^$;"]
+        for path in (*ok, *bad):
+            with self.subTest(path=path):
+                cmd = 'python "%s/scripts/relay_step.py" --job "%s/job"' % (path, path)
+                dec, _reason, _rule = self.hook.validate_deep_research_command(cmd, path + "/job", path)
+                self.assertEqual(bool(self.hook.relay_path_problem(path)), path in bad)
+                self.assertEqual(dec, "deny" if path in bad else "ask")
+
+    def test_b18_deep_research_frame_names_every_protected_file(self):
+        frame = agy_task.DEEP_RESEARCH_FRAME
+        for name in ("relay/", "relay/request.json", "prompt.md", "goal.md", "feedback_*.md", "job.json",
+                     "relay/result.json", "relay/started.json", "relay/foreground.jsonl", "relay/driver_state.json",
+                     "relay/fg_*", "relay/report_<seq>.md", "relay/conversation.json", "relay/progress.jsonl"):
+            with self.subTest(name=name):
+                self.assertIn(name, frame)
 
 
 if __name__ == "__main__":

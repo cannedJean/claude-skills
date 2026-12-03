@@ -14,11 +14,26 @@ the hook answers with {"decision": ...} on stdout:
         agy would without the hook; an empty or unreadable answer counts as deny, so this hook fails closed).
 
 In deep-research mode (AGY_CONFINE_MODE="deep-research"):
+  - Every tool that is not named here (READ_TOOLS, WRITE_TOOLS, run_command, DR_OTHER_TOOLS) is denied with rule "tool":
+    these runs pass --dangerously-skip-permissions, so "ask" means allow. Question tools are refused with guidance.
   - READ_TOOLS are permitted inside <workdir> and AGY_CONFINE_DR_DIR.
-  - Write tools are permitted only inside <workdir>, and caller control files (relay/request.json,
-    prompt.md, goal.md, feedback_*.md, relay/result.json, relay/started.json) are denied with rule "protected".
-  - run_command is permitted only for clean Python execution of relay_step.py --job <workdir> or
-    patch_gemini_app.py without shell chaining / redirections; all other shell commands are denied with rule "shell".
+  - Write tools are permitted only inside <workdir>, and caller control files (prompt.md, goal.md, feedback_*.md,
+    job.json, and EVERY path under relay/: relay/request.json, relay/result.json, relay/started.json,
+    relay/foreground.jsonl, relay/fg_* (R6 foreground tracer files), relay/driver_state.json, the staged reports
+    relay/report_<seq>.md, the conversation pin relay/conversation.json, relay/progress.jsonl; relay_step.py's own
+    writes come from its child processes, which this hook never sees) and every *.py file are denied with rule
+    "protected".
+  - Also denied there with rule "protected": files with an executable/script extension (.bat .cmd .com .exe .ps1
+    .psm1 .vbs .vbe .js .jse .wsf .wsh .lnk .pif .scr .msc .hta .cpl), Python artefacts (.py .pyw .pyc .pyo .pyz
+    .pth), anything under __pycache__, and files named python/python3/py with any extension.
+  - run_command must match exactly INTERP [FLAGS] SCRIPT --job JOB (also --job=JOB; no trailing --worker or any
+    other argument: relay_step.py starts its own worker, on Windows through WMI first and Popen as the fallback;
+    agy never does) (no ' ^ % ! & | < > ( ) ; ` $ or
+    newline anywhere; only ASCII space/tab between tokens; tokens fully double-quoted or unquoted; paths compared
+    literally, ASCII A-Z case and separator folded only, non-ASCII case look-alikes refused): INTERP a bare python / python3 / py (optionally .exe) or the literal sys.executable, FLAGS from
+    -u -B -E -s -S -O -OO, SCRIPT the canonical
+    <AGY_CONFINE_DR_DIR>/scripts/relay_step.py --job <workdir> without shell chaining / redirections; any other
+    script (a relay_step.py in the work dir included) and all other shell commands are denied with rule "shell".
 
 Environment (set by agy_task.py): AGY_CONFINE_ROOT (the root; default: the parent of the cwd),
 AGY_CONFINE_LOG (JSON-lines decision log), AGY_CONFINE_INLINED (JSON list of root-relative files whose full text
@@ -41,6 +56,9 @@ PROTECTED = (".agents", ".agy_task")  # hook config and launcher metadata: reada
 READ_TOOLS = {"view_file", "view_file_outline", "view_code_item", "view_content_chunk", "list_dir", "grep_search",
               "find_by_name", "codebase_search", "search_in_file", "read_file", "read_notebook"}
 VIEW_TOOLS = {"view_file", "view_file_outline", "view_code_item", "view_content_chunk", "read_file"}
+# deep-research mode runs agy with --dangerously-skip-permissions, where `ask` is allow: only tools named here pass
+WRITE_TOOLS = {"write_to_file", "write_file", "replace_file_content", "multi_replace_file_content"}
+DR_OTHER_TOOLS = {"finish", "manage_task"}   # agy's own bookkeeping, seen in live runs
 SHELL_TOOLS = {"run_command", "send_command_input", "read_terminal", "command_status"}
 # file contents and prose, never a path: skipped when scanning arguments (anything else that looks like a path
 # - absolute, rooted, ~, file:, or with a .. segment - is checked whatever its key, e.g. a glob Pattern)
@@ -65,7 +83,15 @@ DOTDOT = re.compile(r"(^|[\\/])\.\.([\\/]|$)")
 
 # Metacharacters for shell chaining and redirection
 SHELL_META_RE = re.compile(r"""[&|;`><\r\n]|\$\(""")
-PYTHON_EXE_RE = re.compile(r"^python(3(\.\d+)?)?(\.exe)?$", re.I)
+# token 0: a bare interpreter name (no path: never a copy agy could have planted) or exactly sys.executable
+PYTHON_EXE_RE = re.compile(r"^(python3?|py)(\.exe)?\Z", re.I | re.A)  # re.A: no Unicode case look-alikes
+# deep-research: nothing agy writes in the work dir may be runnable (Windows executables/scripts) or importable
+EXEC_EXTS = (".bat", ".cmd", ".com", ".exe", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".lnk",
+             ".pif", ".scr", ".msc", ".hta", ".cpl", ".py", ".pyw", ".pyc", ".pyo", ".pyz", ".pth",
+             ".dll", ".pyd", ".msi", ".reg", ".url", ".sct", ".jar")
+PROTECTED_NAMES = ("pyvenv.cfg",)  # a pyvenv.cfg next to a copied interpreter redirects its sys.prefix
+# cmd.exe looks in the current directory before PATH: no python/python3/py with any extension either
+INTERPRETER_STEMS = ("python", "python3", "py")
 ALLOWED_PYTHON_FLAGS = frozenset({"-u", "-B", "-E", "-s", "-S", "-O", "-OO"})
 
 
@@ -214,10 +240,25 @@ def is_protected_file(rel: str, mode: str = "default") -> bool:
             "goal.md",
             "relay/result.json",
             "relay/started.json",
+            "relay/foreground.jsonl",
+            "relay/driver_state.json",
+            "job.json",
         ):
             return True
         if re.match(r"^feedback_[^/]+\.md$", rel_lower):
             return True
+        # X2-B-2: relay/ belongs to the caller and relay_step's own processes (whose writes are not hooked): agy
+        # never writes there. This covers the R6 tracer files (relay/foreground.jsonl, relay/fg_*), the staged
+        # reports (relay/report_<seq>.md), the conversation pin (relay/conversation.json) and relay/progress.jsonl
+        if parts[0].lower() == "relay":
+            return True
+        # nothing agy writes in the work dir may be run or imported: executable/script extensions, Python artefacts,
+        # __pycache__, and any file named like the interpreter (cmd.exe searches the current dir first)
+        # every path part, not only the last: a folder named python.exe/ or x.bat/ is refused too
+        for name in (x.lower().rstrip(". ") for x in parts):
+            if (name == "__pycache__" or name.endswith(EXEC_EXTS) or name in PROTECTED_NAMES
+                    or name.split(".", 1)[0] in INTERPRETER_STEMS):
+                return True
     return False
 
 
@@ -249,99 +290,130 @@ def split_command_line(cmd: str) -> list[str]:
     return tokens
 
 
+# Exact relay shape (round 3; --worker removed in B5 fix 2): INTERP [FLAGS] SCRIPT --job JOB. No shell parsing is trusted: characters a
+# shell or CreateProcess could read differently are refused outright, and every path is compared literally (case and
+# separator folded only, no . / .. collapsing), so the program and script that run are exactly the ones checked.
+DR_FORBIDDEN_CHARS = set("'^%!&|<>();`\r\n$")
+
+
+def _dr_tokens(cmd: str):
+    """[(text, quoted)] for a command line, or None: a token is either "..." (an outer pair, no other quote) or has no
+    quote at all; `--job="..."` is the one exception."""
+    out, i, n = [], 0, len(cmd)
+    while i < n:
+        if cmd[i] in " \t":
+            i += 1
+            continue
+        if cmd[i] == '"':
+            j = cmd.find('"', i + 1)
+            if j < 0 or (j + 1 < n and cmd[j + 1] not in " \t"):
+                return None
+            out.append((cmd[i + 1:j], True))
+            i = j + 1
+            continue
+        j = i
+        while j < n and cmd[j] not in " \t":
+            j += 1
+        tok = cmd[i:j]
+        if tok.startswith('--job="'):
+            k = cmd.find('"', i + 7)
+            if k < 0 or (k + 1 < n and cmd[k + 1] not in " \t"):
+                return None
+            out.append(("--job=" + cmd[i + 7:k], True))
+            i = k + 1
+            continue
+        if '"' in tok:
+            return None
+        out.append((tok, False))
+        i = j
+    return out
+
+
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _lit(path: str) -> str:
+    return path.replace("/", "\\").translate(_ASCII_FOLD)  # ASCII A-Z only: no Unicode case mapping
+
+
+def _case_lookalike(tok: str) -> bool:
+    """A non-ASCII character that str.lower() would change (U+212A KELVIN SIGN -> k, U+212B, U+2126, U+0130 ...)."""
+    return any(ord(c) > 127 and c.lower() != c for c in tok)
+
+
+def _literal_path_ok(tok: str, wanted) -> bool:
+    """tok names one of `wanted` literally: ASCII case and / vs \\ folded, nothing else (no . / .. components)."""
+    if _case_lookalike(tok) or any(part in (".", "..") for part in _lit(tok).split("\\")):
+        return False
+    return _lit(tok) in {_lit(w) for w in wanted if w}
+
+
+def _odd_whitespace(text: str) -> list:
+    return sorted({c for c in text if c.isspace() and c not in " \t"})
+
+
+def relay_path_problem(path: str):
+    """Why validate_deep_research_command refuses every command line that names `path` (the job or the skill folder),
+    else None. deep_research.py asks before it starts anything."""
+    bad = _odd_whitespace(path) or sorted(DR_FORBIDDEN_CHARS.intersection(path))
+    if bad:
+        return "forbidden character(s) %r" % "".join(bad)
+    return "a non-ASCII upper-case letter" if _case_lookalike(path) else None
+
+
 def validate_deep_research_command(cmd: str, root: str, dr_dir: str, cwd: str = ""):
-    """Validates run_command for deep-research mode. Returns (decision, reason, rule)."""
-    if not cmd or not isinstance(cmd, str) or not cmd.strip():
-        return "deny", "empty command line", "shell"
+    """Deep-research run_command: allowed only in the exact shape INTERP [FLAGS] SCRIPT --job JOB (or --job=JOB).
+    Returns (decision, reason, rule)."""
+    def deny(why):
+        return "deny", why + " (deep-research mode runs only: python [-u -B -E -s -S -O -OO] " \
+                             "\"<dr_dir>\\scripts\\relay_step.py\" --job \"<workdir>\")", "shell"
 
-    if SHELL_META_RE.search(cmd):
-        return "deny", "shell chaining and redirection metacharacters are disabled in deep-research mode", "shell"
+    if not isinstance(cmd, str) or not cmd.strip():
+        return deny("empty command line")
+    raw = cmd.strip(" \t")
+    odd_ws = _odd_whitespace(raw)
+    if odd_ws or raw != raw.strip():
+        return deny("only ASCII space and tab may separate tokens (found %r)" % "".join(odd_ws or raw))
+    if _case_lookalike(raw.split(None, 1)[0] if raw.split() else ""):
+        return deny("non-ASCII case look-alike in the interpreter")
+    bad = sorted(DR_FORBIDDEN_CHARS.intersection(raw))
+    if bad:
+        return deny("forbidden character(s) %r in the command line" % "".join(bad))
+    toks = _dr_tokens(raw)
+    if not toks:
+        return deny("malformed quoting: a token must be fully double-quoted or carry no quote")
+    if not dr_dir:
+        return deny("no deep-research skill dir (AGY_CONFINE_DR_DIR) is set")
 
-    try:
-        tokens = [t.strip('"\'') for t in split_command_line(cmd)]
-    except ValueError as e:
-        return "deny", f"malformed command syntax: {e}", "shell"
-
-    if not tokens:
-        return "deny", "empty command line", "shell"
-
-    # Token 0: Python interpreter validation
-    exe_token = tokens[0]
-    exe_base = os.path.basename(exe_token).lower()
-    is_python = bool(PYTHON_EXE_RE.match(exe_base) or exe_base in ("py", "py.exe"))
-    if not is_python:
-        try:
-            if canon(exe_token) == canon(sys.executable):
-                is_python = True
-        except Exception:
-            pass
-    if not is_python:
-        return "deny", f"executable {exe_token!r} is not a supported Python interpreter", "shell"
-
-    # Locate script token while skipping permitted python options
-    script_token = None
-    script_idx = -1
-    for i, tok in enumerate(tokens[1:], start=1):
-        if tok.startswith("-"):
-            if tok in ALLOWED_PYTHON_FLAGS:
-                continue
-            return "deny", f"python option {tok!r} is not permitted in deep-research mode", "shell"
-        script_token = tok
-        script_idx = i
-        break
-
-    if not script_token:
-        return "deny", "no Python script specified in command line", "shell"
-
-    script_base = os.path.basename(script_token).lower()
-    if script_base not in ("relay_step.py", "patch_gemini_app.py"):
-        return ("deny",
-                f"script {script_token!r} is not permitted in deep-research mode: only relay_step.py and patch_gemini_app.py are allowed",
-                "shell")
-
-    cmd_cwd = cwd if cwd else root
-    if os.path.dirname(script_token):
-        script_path = canon(script_token if os.path.isabs(script_token) else os.path.join(cmd_cwd, script_token))
-        if not (inside(script_path, root) or (bool(dr_dir) and inside(script_path, dr_dir))):
-            return "deny", f"script path {script_token!r} must be located inside workdir or dr_dir", "shell"
-
-    script_args = tokens[script_idx + 1:]
-
-    if script_base == "relay_step.py":
-        job_target = None
-        i = 0
-        while i < len(script_args):
-            arg = script_args[i]
-            if arg == "--job":
-                if i + 1 < len(script_args):
-                    job_target = script_args[i + 1]
-                    i += 2
-                    continue
-                else:
-                    return "deny", "--job missing argument value", "shell"
-            elif arg.startswith("--job="):
-                job_target = arg.split("=", 1)[1].strip('"\'')
-                i += 1
-                continue
-            elif arg == "--worker":
-                i += 1
-                continue
-            else:
-                return "deny", f"unrecognized argument {arg!r} for relay_step.py", "shell"
-
-        if not job_target:
-            return "deny", "relay_step.py requires --job <workdir> argument", "shell"
-
-        job_path = canon(job_target if os.path.isabs(job_target) else os.path.join(cmd_cwd, job_target))
-        if job_path != canon(root):
-            return "deny", f"--job target {job_target!r} does not match workdir {root}", "shell"
-
-    elif script_base == "patch_gemini_app.py":
-        allowed_patch_args = {"--restore", "--show"}
-        for arg in script_args:
-            if arg not in allowed_patch_args:
-                return "deny", f"argument {arg!r} is not permitted for patch_gemini_app.py", "shell"
-
+    interp, quoted = toks[0]
+    exe_ok = (not quoted and bool(PYTHON_EXE_RE.match(interp))) or _literal_path_ok(
+        interp, (sys.executable, os.path.realpath(sys.executable)))
+    if not exe_ok:
+        return deny("interpreter %r is not a bare python/python3/py or the literal sys.executable" % interp)
+    i = 1
+    while i < len(toks) and not toks[i][1] and toks[i][0] in ALLOWED_PYTHON_FLAGS:
+        i += 1
+    if i >= len(toks):
+        return deny("no script")
+    expected = canon(os.path.join(dr_dir, "scripts", "relay_step.py"))
+    script = toks[i][0]
+    if not _literal_path_ok(script, (os.path.join(dr_dir, "scripts", "relay_step.py"), expected)):
+        return deny("script %r is not literally %s" % (script, expected))
+    rest = [t for t, _ in toks[i + 1:]]
+    if rest[:1] == ["--job"] and len(rest) >= 2:
+        job, tail = rest[1], rest[2:]
+    elif rest[:1] and rest[0].startswith("--job="):
+        job, tail = rest[0][len("--job="):], rest[1:]
+    else:
+        return deny("--job <workdir> must follow the script")
+    if tail:   # nothing after the job dir (a trailing --worker included: relay_step.py spawns its worker itself)
+        return deny("unexpected arguments %r" % tail)
+    if not _literal_path_ok(job, (root, canon(root))):
+        return deny("--job %r is not literally the work dir %s" % (job, root))
+    if inside(expected, canon(root)):
+        return deny("the deep-research skill's relay_step.py resolves inside the work dir")
+    if hard_linked(expected):
+        return "deny", f"{expected} is a hard link (it shares its data with another path); not allowed", "hard_link"
     return "ask", "", ""
 
 
@@ -409,7 +481,8 @@ def decide(payload: dict, root: str, inlined=frozenset(), mode: str = "default",
         if inside(path, root):
             rel = os.path.relpath(path, root)
             if name not in READ_TOOLS and is_protected_file(rel, mode):
-                return "deny", f"{rel.replace('\\', '/')} is read-only in this session", hits, "protected"
+                rel = rel.replace("\\", "/")
+                return "deny", f"{rel} is read-only in this session", hits, "protected"
 
     # last, after every argument passed the checks above: a token-saving refusal must never hide an attempt to get
     # out made in the same call (that one has to be logged and counted under its own rule)
@@ -420,6 +493,8 @@ def decide(payload: dict, root: str, inlined=frozenset(), mode: str = "default",
                 return "deny", (f"the full text of {rel} is already in your prompt: read it there instead of "
                                 f"opening the file"), hits, "inlined"
 
+    if mode == "deep-research" and name not in READ_TOOLS | WRITE_TOOLS | DR_OTHER_TOOLS:
+        return "deny", f"tool {name} is disabled in deep-research mode", hits, "tool"
     return "ask", "", hits, ""
 
 

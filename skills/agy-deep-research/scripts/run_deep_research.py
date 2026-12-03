@@ -1,15 +1,52 @@
+"""run_deep_research.py - Gemini Deep Research driver (one step per run) for the relay (relay_step.py).
+
+Runs one step on the Gemini desktop app through Windows UI Automation on the tool's hidden desktop
+(gemini_host.Host for the instance, uia_backend.UiaTree for the tree, steps.py for the step logic):
+
+  plan    new chat -> model / thinking level -> Deep Research -> prompt -> send; prints `[CONVERSATION] {...}` once
+          the chat's URL binds, then cancels the plan card's countdown and prints the
+          `=== [PLAN_REVIEW_HOOK_START] ===` block {"event", "status", "url", "plan", "plan_count" (plan-control turns),
+          "cancel" (how the countdown was stopped)}.
+  edit    on --resume-url: `연구 계획 수정` -> feedback -> send -> the revised card (countdown cancelled) -> the same block
+          (event on_plan_revised). The previous step's cancel result comes from <job>/relay/driver_state.json.
+  probe   read-only; prints one JSON line {"start_enabled": bool, "plan_cards": int, "research_started": bool,
+          "url": str} (an active start button on any plan card, the number of plan-control turns, i.e. turns holding
+          any plan control, a startless one included - the same count as `plan_count` above -, whether a research
+          signal (status, thought title or done phrase) follows the newest plan-control turn, the bound
+          conversation's URL).
+  approve on --resume-url, only with this job's reviewed driver state for that URL (relay/driver_state.json from the
+          plan/edit step; else PLAN_CARD_STALE before anything is touched): `[CONVERSATION]`, then steps.approve with
+          expect_cards = the reviewed plan-control turn count, printing `Clicking '연구 시작'` right before its single
+          plan_start Invoke and `Deep Research is running in the background` once a progress signal is seen; then
+          the research path below.
+  collect on --resume-url: `[CONVERSATION]`, then the research path. Never invokes anything but the stall recovery.
+  auto    the plan path (prints the `--- [Research Plan] ---` block, no PLAN_REVIEW_HOOK block, saves the driver
+          state), then approve with expect_cards = the plan's count, then the research path. The plan_start Invoke
+          lives in steps.approve only.
+  research path (approve / collect / auto): steps.wait_research with `[Ns] Progress: <text>` lines and
+          steps.recover_conversation as its one stall recovery; when the wait ended, one `[RESEARCH_META] {json}` line
+          {host_mode, switches (allowed switch NAMES on the running browser's command line, never a value),
+          longest_no_change_s, recoveries, research_completion_verified (False on D1, else True only when the wait
+          completed), report_warnings (structural_check, success only)} - also before the error record when the wait
+          or the extraction failed. Then steps.extract_report (re-binds the job URL exactly; CONVERSATION_MISMATCH /
+          REPORT_EMPTY print and write nothing), the scrubbed Markdown to --output (atomic), the META line,
+          `[REPORT_PROVENANCE] {conversation_id, url, report_title}` as the last line before
+          `=== DEEP RESEARCH REPORT START ===`, the report, `=== DEEP RESEARCH REPORT END ===`.
+
+Every step holds the host lock (HOST_BUSY when another step holds it) and records its job in host.json before it acts. A failure
+prints one JSON line {"status": "error", "code", "message"?, "details"?} on stdout and the same record, with
+"exit_code", after `[DRIVER_ERROR] ` on stderr (the relay maps it); exit 2 = the job / caller decides, 3 = environment
+or UI drift (exit_code_for). Everything printed passes privacy.scrub.
+"""
 import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    sync_playwright = None
 
 # Ensure UTF-8 output on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -23,175 +60,113 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from patch_gemini_app import CDP_PORT, ensure_gemini_running_with_cdp
+import gemini_host  # noqa: E402
+import locators  # noqa: E402
+import privacy  # noqa: E402
+import relay_step  # noqa: E402  (shared constants only: deadline, error-record prefix)
+import steps  # noqa: E402
+import uia_backend  # noqa: E402  (imports no comtypes: load_com() does, after the desktop switch)
 
+DRIVER_NOT_IMPLEMENTED = {"status": "error", "code": "UIA_DRIVER_NOT_IMPLEMENTED"}   # a step without a handler
+PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "
+CONVERSATION_PREFIX = "[CONVERSATION] "
+HOOK_START = "=== [PLAN_REVIEW_HOOK_START] ==="
+HOOK_END = "=== [PLAN_REVIEW_HOOK_END] ==="
+PLAN_BLOCK_START = "--- [Research Plan] ---"
+PLAN_BLOCK_END = "-----------------------"
+LINE_PROMPT_SENT = "Prompt submitted."               # relay: prompt_sent (the request acted on the app)
+LINE_EDIT_CLICKED = "Clicking '계획 수정' (edit-button)..."  # relay: edit_button_clicked
+LINE_CONFIRM = relay_step.LINE_CONFIRM            # relay: confirm_clicked (printed right before the plan_start Invoke)
+LINE_MONITOR = relay_step.LINE_MONITOR            # printed once the start showed progress
+META_PREFIX = relay_step.RESEARCH_META_PREFIX
+REPORT_START = relay_step.REPORT_START
+REPORT_END = relay_step.REPORT_END
+STATE_FILE = os.path.join("relay", "driver_state.json")
+DRIVER_ERROR_PREFIX = relay_step.DRIVER_ERROR_PREFIX   # stderr: the record relay_step.classify reads
+DEADLINE_ENV = relay_step.STEP_DEADLINE_ENV       # the relay's deadline for this run (seconds)
+RELAY_PLAN_DEADLINE = relay_step.PLAN_DEADLINE    # single source: the relay's default plan/edit deadline
+RELAY_AUTO_PLAN_DEADLINE = relay_step.AUTO_PLAN_DEADLINE   # relay: auto deadline = timeout + this
+RELAY_RESEARCH_MARGIN = relay_step.RESEARCH_DEADLINE_MARGIN   # relay: approve/collect deadline = timeout + this
+DEFAULT_TIMEOUT_S = relay_step.REPORT_TIMEOUT   # --timeout default (4200)
+SETUP_MARGIN_S = 60    # host ensure, menus and typing before the timed waits of a plan/edit step
+MIN_CARD_WAIT_S = 60   # measured: a plan card appears about 21 s after the send
+EXTRACT_MARGIN_S = 60  # extraction, the output file and the report block after the research wait
+RECOVERY_MARGIN_S = steps.recovery_budget_s(steps.StepConfig())  # worst case of one spec 11-12 recovery (205 s)
+MIN_RESEARCH_WAIT_S = 60  # less is not a research wait (an already complete research is held complete_hold_s)
+RESEARCH_STEPS = ("approve", "collect", "auto")
+DEFAULT_MODEL = "Pro"
 
-HTML_TO_MARKDOWN_JS = r"""
-(rootSelector) => {
-    const findReportRoot = () => {
-        const immersiveMsg = document.querySelector(
-            'deep-research-immersive-panel message-content, ' +
-            'deep-research-immersive-panel [data-test-id="message-content"], ' +
-            'deep-research-immersive-panel .markdown, ' +
-            '.deep-research-content .markdown'
-        );
-        if (immersiveMsg && immersiveMsg.innerText.trim().length > 200) return immersiveMsg;
-        const responses = Array.from(document.querySelectorAll('model-response message-content .markdown, model-response message-content'));
-        if (responses.length > 0) return responses[responses.length - 1];
-        return null;
-    };
+# exit codes (relay_step.FAILURES uses the same split): 2 = the job / caller decides, the app state is known;
+# anything not listed is 3 (environment, host, UI drift or a driver bug).
+EXIT_JOB = 2
+EXIT_ENV = 3
+JOB_LEVEL_CODES = frozenset({
+    "CONVERSATION_MISMATCH", "SAFETY_BLOCKED", "GEMINI_ERROR_RESPONSE", "PLAN_TIMEOUT", "PLAN_CARD_COUNT_MISMATCH",
+    "UNREVIEWED_START", "COUNTDOWN_NOT_CANCELLED", "INPUT_NOT_EMPTY", "PROMPT_READBACK_MISMATCH", "NO_PLAN_CARD",
+    "MODEL_NOT_AVAILABLE", "MODEL_AMBIGUOUS", "MODEL_NOT_SELECTED", "HOST_MODE_UNAVAILABLE",
+    "ALREADY_STARTED", "PLAN_CARD_STALE", "RESEARCH_NOT_STARTED", "RESEARCH_STALLED", "RECOVERY_UNAVAILABLE",
+    "RESEARCH_TIMEOUT", "REPORT_EMPTY",
+})
 
-    const root = rootSelector ? document.querySelector(rootSelector) : findReportRoot();
-    if (!root) return { markdown: '', sources: [] };
-
-    const convertNode = (node, listDepth = 0) => {
-        if (!node) return '';
-        if (node.nodeType === Node.TEXT_NODE) {
-            return node.nodeValue || '';
-        }
-        if (node.nodeType !== Node.ELEMENT_NODE) return '';
-
-        const tag = node.tagName.toLowerCase();
-        if (['script', 'style', 'mat-icon', 'gem-icon', 'button', 'remy-processing-state', 'thinking-overlay'].includes(tag)) {
-            return '';
-        }
-
-        const childrenText = () => Array.from(node.childNodes).map(c => convertNode(c, listDepth)).join('');
-
-        switch (tag) {
-            case 'h1': return `\n\n# ${childrenText().trim()}\n\n`;
-            case 'h2': return `\n\n## ${childrenText().trim()}\n\n`;
-            case 'h3': return `\n\n### ${childrenText().trim()}\n\n`;
-            case 'h4': return `\n\n#### ${childrenText().trim()}\n\n`;
-            case 'h5': return `\n\n##### ${childrenText().trim()}\n\n`;
-            case 'h6': return `\n\n###### ${childrenText().trim()}\n\n`;
-            case 'p': return `\n\n${childrenText().trim()}\n\n`;
-            case 'br': return '\n';
-            case 'hr': return '\n\n---\n\n';
-            case 'strong':
-            case 'b': {
-                const t = childrenText().trim();
-                return t ? `**${t}**` : '';
-            }
-            case 'em':
-            case 'i': {
-                const t = childrenText().trim();
-                return t ? `*${t}*` : '';
-            }
-            case 'code': {
-                if (node.parentElement && node.parentElement.tagName.toLowerCase() === 'pre') {
-                    return node.innerText || '';
-                }
-                const t = childrenText().trim();
-                return t ? `\`${t}\`` : '';
-            }
-            case 'pre': {
-                const codeEl = node.querySelector('code');
-                const raw = (codeEl ? codeEl.innerText : node.innerText) || '';
-                return `\n\n\`\`\`\n${raw.trim()}\n\`\`\`\n\n`;
-            }
-            case 'blockquote': {
-                const lines = childrenText().trim().split('\n').map(l => `> ${l}`).join('\n');
-                return `\n\n${lines}\n\n`;
-            }
-            case 'a': {
-                const href = node.getAttribute('href') || '';
-                const text = childrenText().trim() || href;
-                if (href && href.startsWith('http')) {
-                    return `[${text}](${href})`;
-                }
-                return text;
-            }
-            case 'ul': {
-                const items = Array.from(node.children).filter(c => c.tagName.toLowerCase() === 'li').map(li => {
-                    const indent = '  '.repeat(listDepth);
-                    return `${indent}- ${convertNode(li, listDepth + 1).trim()}`;
-                }).join('\n');
-                return `\n${items}\n`;
-            }
-            case 'ol': {
-                const items = Array.from(node.children).filter(c => c.tagName.toLowerCase() === 'li').map((li, idx) => {
-                    const indent = '  '.repeat(listDepth);
-                    return `${indent}${idx + 1}. ${convertNode(li, listDepth + 1).trim()}`;
-                }).join('\n');
-                return `\n${items}\n`;
-            }
-            case 'li': {
-                return childrenText().replace(/^\n+|\n+$/g, '');
-            }
-            case 'table': {
-                const rows = Array.from(node.querySelectorAll('tr'));
-                if (rows.length === 0) return '';
-                const matrix = rows.map(r =>
-                    Array.from(r.querySelectorAll('th, td')).map(cell =>
-                        (cell.innerText || '').trim().replace(/\s+/g, ' ').replace(/\|/g, '\\|')
-                    )
-                ).filter(r => r.length > 0);
-                if (matrix.length === 0) return '';
-                const colCount = Math.max(...matrix.map(r => r.length));
-                const norm = matrix.map(r => {
-                    while (r.length < colCount) r.push('');
-                    return `| ${r.join(' | ')} |`;
-                });
-                const sep = `| ${Array(colCount).fill('---').join(' | ')} |`;
-                norm.splice(1, 0, sep);
-                return `\n\n${norm.join('\n')}\n\n`;
-            }
-            default:
-                return childrenText();
-        }
-    };
-
-    // which research the extracted panel belongs to (read in the same evaluate as the report itself)
-    const researchIdentity = () => ({
-        chipTitles: Array.from(document.querySelectorAll('immersive-entry-chip .card-title'))
-            .map(e => (e.innerText || '').trim().replace(/\s+/g, ' ')).filter(Boolean),
-        panelTitle: ((document.querySelector('deep-research-immersive-panel h2.title-text, deep-research-immersive-panel .title-text') || {}).innerText || '')
-            .trim().replace(/\s+/g, ' ')
-    });
-
-    let md = convertNode(root)
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-
-    const sourceLinks = [];
-    const seenUrls = new Set();
-    const linkEls = Array.from(document.querySelectorAll('deep-research-immersive-panel a[href^="http"], sources-list a[href^="http"], [data-test-id*="source"] a[href^="http"], model-response a[href^="http"]'));
-    for (const a of linkEls) {
-        const href = a.getAttribute('href');
-        if (!href || href.includes('google.com/search') || href.includes('support.google.com') || seenUrls.has(href)) continue;
-        seenUrls.add(href);
-        const title = (a.innerText || a.getAttribute('aria-label') || href).trim().replace(/\s+/g, ' ');
-        sourceLinks.push({ title: title || href, url: href });
-    }
-
-    return { markdown: md, sources: sourceLinks, ...researchIdentity() };
+# Thinking-level words the menu may show for a requested level (the menu item names are read at run time; a ko
+# account shows `높음` for "high"). The requested value itself is always tried first.
+THINKING_WORDS = {
+    "high": ("high", "높음"),
+    "medium": ("medium", "보통", "중간"),
+    "standard": ("standard", "표준"),
+    "low": ("low", "낮음"),
 }
-"""
+
+
+def exit_code_for(code: str) -> int:
+    return EXIT_JOB if code in JOB_LEVEL_CODES else EXIT_ENV
+
+
+def _say(text: str) -> None:
+    print(privacy.scrub(str(text)), flush=True)
+
+
+# Every line the relay (relay_step.py) reads as protocol: block markers, the hook markers, the prefixed records and
+# the control lines. A Gemini-derived line printed before the report block whose stripped form equals or starts with
+# one of them (or is a progress line) is printed defanged (X2-C-2), so Gemini's text never stands in for the driver's.
+PROTOCOL_TOKENS = tuple(t.strip() for t in (
+    relay_step.REPORT_START, relay_step.REPORT_END, relay_step.PLAN_BLOCK_START, relay_step.PLAN_BLOCK_END,
+    relay_step.MARK_START, relay_step.MARK_END, relay_step.PROVENANCE_PREFIX, relay_step.RESEARCH_META_PREFIX,
+    relay_step.CONVERSATION_PREFIX, relay_step.DRIVER_ERROR_PREFIX, relay_step.LINE_CONFIRM, relay_step.LINE_EDIT,
+    relay_step.LINE_MONITOR, relay_step.LINE_PROMPT_SENT))
+DEFANG = "> "
+
+
+def defang_line(line: str) -> str:
+    """`line` with DEFANG in front when its stripped form equals or starts with a protocol token or is a progress
+    line; else unchanged."""
+    s = (line or "").strip()
+    if s and (s.startswith(PROTOCOL_TOKENS) or relay_step.PROGRESS_RE.match(s)):
+        return DEFANG + line
+    return line
+
+
+def _plan_block(plan_text: str) -> None:
+    """The `--- [Research Plan] ---` block, line by line: every plan line (already scrubbed one by one by
+    extract_plan_text) defanged and scrubbed on its own, so a short block with one sensitive line never collapses
+    into one redaction token that swallows the markers (X2-C-9)."""
+    print("", flush=True)
+    print(PLAN_BLOCK_START, flush=True)
+    for line in (plan_text or "").split("\n"):
+        _say(defang_line(line))
+    print(PLAN_BLOCK_END, flush=True)
+    print("", flush=True)
 
 
 def log(msg):
-    ts = time.strftime("%H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
+    _say(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
 
 # --------------------------------------------------------------------------- conversation identity
-# The Gemini desktop app has ONE page, shared by every driver process connected over CDP. Another job's driver
-# (or the user) can move it to a different conversation at any time, so nothing is read, clicked or extracted
-# unless the page is on this step's conversation, and the report panel shows this conversation's research.
 # The same url parser lives in relay_step.py and deep_research.py (tests/test_conversation_identity.py keeps
 # the three in step).
 _CONVERSATION_PATH_RE = re.compile(r"(?:^|/)app/([A-Za-z0-9_-]+)(?:/|$)", re.IGNORECASE)
 _GEMINI_HOSTS = ("gemini.google.com",)
-PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "
-CONVERSATION_PREFIX = "[CONVERSATION] "
-IDENTITY_GRACE_POLLS = 3   # consecutive polls a foreign report panel / missing research chip is tolerated
-USER_QUERIES_JS = r"""() => Array.from(document.querySelectorAll('user-query'))
-    .map(q => (q.innerText || '').trim().replace(/\s+/g, ' '))"""
-
-
-class ConversationMismatch(RuntimeError):
-    """The page shows another conversation (or another research's report panel) than this step's."""
 
 
 def conversation_id_from_url(url):
@@ -209,83 +184,6 @@ def conversation_id_from_url(url):
     return m.group(1).lower() if m else None
 
 
-def _page_url(page):
-    url = getattr(page, "url", "")
-    return url if isinstance(url, str) else ""
-
-
-def assert_conversation(page, expected_id, where):
-    """Fail closed when the page is not on expected_id (nothing pinned yet -> no check). Returns the page's id."""
-    actual = conversation_id_from_url(_page_url(page))
-    if expected_id and actual != expected_id:
-        raise ConversationMismatch(
-            f"Conversation mismatch ({where}): expected {expected_id}, page is on {actual or _page_url(page) or 'unknown'}. "
-            "Another job or the user moved the shared Gemini page; nothing from it was used.")
-    return actual
-
-
-def bind_conversation(page, resume_url):
-    """Settle the page on the step's conversation and return its id. 'current' pins whatever conversation is open."""
-    if resume_url == "current":
-        cid = conversation_id_from_url(_page_url(page))
-        if not cid:
-            raise ConversationMismatch(
-                f"Conversation mismatch (resume): --resume-url current, but the page is on no conversation ({_page_url(page) or 'unknown'}).")
-        log(f"Using the conversation that is open: {cid}")
-        return cid
-    want = conversation_id_from_url(resume_url)
-    if not want:
-        raise ConversationMismatch(f"Conversation mismatch (resume): --resume-url names no conversation: {resume_url!r}")
-    if conversation_id_from_url(_page_url(page)) != want:
-        log(f"Navigating to conversation: {resume_url}")
-        page.goto(resume_url, wait_until="domcontentloaded")
-        time.sleep(2.5)
-    assert_conversation(page, want, "after navigation")
-    return want
-
-
-def _norm_title(title):
-    return " ".join(str(title or "").split()).casefold()
-
-
-def check_research_identity(state, research_title):
-    """-> (research_title, problem or None). The research is this conversation's when its chip is on the page and
-    the open report panel shows that research. The first chip title seen on the verified conversation is pinned.
-    States without title fields (older UI, no chip yet) are not judged."""
-    chips = [c for c in (state.get("chipTitles") or []) if _norm_title(c)]
-    panel = state.get("panelTitle") or ""
-    if not research_title:
-        if not chips:
-            return research_title, None
-        research_title = chips[-1]
-    want = _norm_title(research_title)
-    if chips and want not in {_norm_title(c) for c in chips}:
-        return research_title, f"the conversation no longer shows the research '{research_title}' (chips on the page: {chips})"
-    if _norm_title(panel) and _norm_title(panel) != want:
-        return research_title, f"the report panel shows the research '{panel}', not this conversation's '{research_title}'"
-    return research_title, None
-
-
-def panel_unverified(state, research_title):
-    """True while a report panel is open but this conversation shows no research chip to match it against: the panel
-    lives in the app shell and may still show another conversation's research (older UI without title fields: False)."""
-    if research_title or "chipTitles" not in state:
-        return False
-    chips = [c for c in (state.get("chipTitles") or []) if _norm_title(c)]
-    return not chips and bool(_norm_title(state.get("panelTitle")))
-
-
-def open_research_panel(page, research_title):
-    """Click this conversation's research chip so the (global) report panel shows it."""
-    try:
-        chip = page.locator("immersive-entry-chip gem-processing-card", has_text=research_title).last
-        if chip.count() > 0:
-            chip.click(force=True)
-            time.sleep(1.5)
-    except Exception:
-        pass
-
-
 def format_report_provenance(result):
     """The stdout line the relay turns into result.json provenance; printed right before the report block."""
     return PROVENANCE_PREFIX + json.dumps({k: result.get(k) for k in ("conversation_id", "url", "report_title")}, ensure_ascii=False)
@@ -295,39 +193,6 @@ def format_conversation_line(conversation_id, url):
     """The stdout line the relay persists (relay/conversation.json) the moment the step's conversation is bound,
     so a later collect finds the research even when this run fails or dies."""
     return CONVERSATION_PREFIX + json.dumps({"conversation_id": conversation_id, "url": url}, ensure_ascii=False)
-
-
-def assert_fresh_new_chat(page):
-    """Right before a new chat's prompt is typed the page must be on no conversation (/app): otherwise the prompt
-    would continue whatever conversation another job (or the user) left on the shared page."""
-    cid = conversation_id_from_url(_page_url(page))
-    if cid:
-        raise ConversationMismatch(
-            f"Conversation mismatch (new chat): the page is on conversation {cid}, not on a new chat, before the prompt "
-            "was sent; nothing was typed.")
-
-
-def _normalized_prompt(prompt_text):
-    """The whole prompt, whitespace-collapsed: composed prompts share their opening template, so a head is not enough."""
-    return " ".join(str(prompt_text or "").split())
-
-
-def verify_new_chat_conversation(page, prompt_text, where="new chat"):
-    """A new chat owns only the conversation its own prompt created: the page's conversation must hold exactly one
-    user query, this run's prompt. Another job's conversation (the shared page moved before ours got its id) fails
-    closed here, before anything on it is clicked. -> the conversation id"""
-    cid = conversation_id_from_url(_page_url(page))
-    if not cid:
-        raise ConversationMismatch(f"Conversation mismatch ({where}): the page has no conversation id ({_page_url(page) or 'unknown'}).")
-    queries = evaluate_with_navigation_retry(page, USER_QUERIES_JS) or []
-    assert_conversation(page, cid, where)
-    full = _normalized_prompt(prompt_text)
-    if len(queries) != 1 or (full and full not in queries[0]):
-        first = (queries[0] if queries else "")[:80]
-        raise ConversationMismatch(
-            f"Conversation mismatch ({where}): conversation {cid} is not this run's new chat "
-            f"({len(queries)} user queries; first: {first!r}); nothing on it was touched.")
-    return cid
 
 
 REQUIRED_XML_TAGS = (
@@ -340,7 +205,6 @@ REQUIRED_XML_TAGS = (
 
 
 def has_full_xml_prompt_structure(text: str) -> bool:
-    import re
     clean = (text or "").strip()
     return all(
         re.search(rf"<{tag}\b[^>]*>.*?</{tag}>", clean, re.S | re.I)
@@ -357,7 +221,6 @@ def build_structured_xml_prompt(
     workspace_sources: str | None = None,
 ) -> str:
     """Wrap a topic/objective into the 5-block XML Deep Research architecture."""
-    import re
     obj_clean = (objective or "").strip()
     if not re.match(
         r"^(?:compare|analyze|synthesize|evaluate|investigate|conduct|design|benchmark|분석|비교|종합|평가|조사|검증)",
@@ -448,7 +311,6 @@ def build_structured_xml_prompt(
 
 
 def validate_edit_instructions(edit_prompt: str, allow_questions: bool = False) -> str:
-    import re
     clean = (edit_prompt or "").strip()
     if not clean:
         raise ValueError("--edit-prompt cannot be empty.")
@@ -468,743 +330,17 @@ def validate_edit_instructions(edit_prompt: str, allow_questions: bool = False) 
     return clean
 
 
-def get_gemini_page(browser, timeout_sec=15):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        for ctx in browser.contexts:
-            for pg in ctx.pages:
-                if "gemini.google.com" in pg.url:
-                    return pg
-        time.sleep(0.5)
-    raise RuntimeError("Could not find a gemini.google.com page in the local Gemini app.")
-
-
-def prevent_background_throttling(page):
+def plan_max_wait_default():
+    """Cap (s) for the plan-card wait (steps.StepConfig.card_timeout_s). GEMINI_DR_PLAN_MAX_WAIT, default 900."""
     try:
-        cdp = page.context.new_cdp_session(page)
-        cdp.send("Page.enable")
-        cdp.send("Page.setWebLifecycleState", {"state": "active"})
-        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
-    except Exception as e:
-        log(f"Note: CDP focus emulation setup warning (non-fatal): {e}")
+        return max(1, int(os.environ.get("GEMINI_DR_PLAN_MAX_WAIT", "900")))
+    except ValueError:
+        return 900
 
 
-_SHOW_THINKING_MARKERS = ("과정 표시", "생각 표시", "show thinking", "hide thinking", "과정 숨기기")
-
-
-def is_thinking_level_control(label):
-    """True only for the composer's thinking-level picker, never for the per-response
-    'show thinking' toggle, which shares 'thinking'/'생각' in its label."""
-    low = (label or "").strip().lower()
-    if not low or any(m in low for m in _SHOW_THINKING_MARKERS):
-        return False
-    return any(k in low for k in ("thinking level", "사고 수준", "high", "medium", "low", "높음", "중간", "보통", "낮음"))
-
-
-def log_current_model_mode(page):
-    """Read-only: report the model shown in an existing conversation. Never clicks.
-    The model was locked when the chat was created (plan/auto); a reload may display the
-    app default (e.g. 'Flash'), and switching it now would alter the conversation."""
-    want = os.environ.get("GEMINI_DR_MODE", "Pro").strip() or "Pro"
-    shown = ""
-    try:
-        for sel in ('[data-test-id*="mode-menu"]', 'button[aria-label*="Model selector"]',
-                    'button[aria-label*="모델 선택"]', '[data-test-id="bard-mode-menu-button"]',
-                    'bard-mode-switcher button', 'gem-menu-button button'):
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible():
-                shown = str(loc.inner_text() or loc.get_attribute("aria-label") or "").strip()
-                break
-    except Exception as e:
-        log(f"Notice: model mode read skipped ({e})")
-    log(f"[MODEL_OBSERVED] shown='{shown}' locked_target='{want}' (read-only; menu not touched)")
-    if shown and want.lower() not in shown.lower():
-        log(f"Warning: composer shows '{shown}' but job was locked to '{want}' at plan time. "
-            "Not switching mid-conversation; verify the conversation's model in the app.")
-    return shown
-
-
-def ensure_pro_mode(page):
-    """Ensure the wanted model mode and thinking level are selected. Default 'Pro' / 'high';
-    GEMINI_DR_MODE selects model, GEMINI_DR_THINKING selects reasoning intensity."""
-    target = os.environ.get("GEMINI_DR_MODE", "Pro").strip() or "Pro"
-    thinking_target = os.environ.get("GEMINI_DR_THINKING", "high").strip() or "high"
-    mode_selectors = [
-        '[data-test-id*="mode-menu"]',
-        'button[aria-label*="Model selector"]',
-        'button[aria-label*="모델 선택"]',
-        'gem-menu-button button',
-        'gem-menu-button',
-        'button[aria-label*="Gemini"]',
-        '[data-test-id="bard-mode-menu-button"]',
-        'bard-mode-switcher button',
-    ]
-    combined_selector = ", ".join(mode_selectors)
-    try:
-        page.wait_for_selector(combined_selector, timeout=10000)
-    except Exception:
-        pass
-
-    mode_btn = None
-    for sel in mode_selectors:
-        loc = page.locator(sel).first
-        try:
-            if loc.count() > 0 and loc.is_visible():
-                mode_btn = loc
-                break
-        except Exception:
-            continue
-
-    if not mode_btn:
-        mode_btn = page.locator(combined_selector).first
-
-    if mode_btn.count() > 0:
-        current_mode = str(mode_btn.inner_text() or mode_btn.get_attribute("aria-label") or "").strip()
-        if target.lower() not in current_mode.lower():
-            log(f"Current model mode is '{current_mode}'. Switching to '{target}'...")
-            mode_btn.evaluate("el => el.click()")
-            time.sleep(0.8)
-            switched = page.evaluate(
-                """(target) => {
-                    const targetLower = target.toLowerCase();
-                    const items = Array.from(document.querySelectorAll(
-                        'button[role="menuitemradio"], button[role="menuitem"], [role="menuitemradio"], [role="menuitem"], mat-option'
-                    ));
-                    const proItem = items.find(el => {
-                        const txt = (el.innerText || '').trim().toLowerCase();
-                        return txt.includes(targetLower) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-                    });
-                    if (proItem) {
-                        (proItem.querySelector('button') || proItem).click();
-                        return true;
-                    }
-                    return false;
-                }""", target
-            )
-            if switched:
-                time.sleep(1.0)
-                new_mode = str(mode_btn.inner_text() or mode_btn.get_attribute("aria-label") or "").strip()
-                log(f"Switched model mode to: {new_mode}")
-            else:
-                log(f"Warning: Could not find enabled '{target}' option in mode menu.")
-                page.keyboard.press("Escape")
-        else:
-            log(f"Model mode already set to: {current_mode}")
-
-    # Select thinking level if UI controls are present
-    thinking_selectors = [
-        '[data-test-id*="thinking"]',
-        'button[aria-label*="Thinking"]',
-        'button[aria-label*="사고"]',
-        'button[aria-label*="thinking"]',
-        '[aria-label*="Thinking level"]',
-        '[aria-label*="사고 수준"]',
-    ]
-    try:
-        thinking_btn = None
-        for sel in thinking_selectors:
-            loc = page.locator(sel).first
-            try:
-                if loc.count() > 0 and loc.is_visible():
-                    label = str(loc.inner_text() or loc.get_attribute("aria-label") or "")
-                    if not is_thinking_level_control(label):
-                        continue  # e.g. the '생각하는 과정 표시' toggle on a response
-                    thinking_btn = loc
-                    break
-            except Exception:
-                continue
-
-        if thinking_btn and thinking_btn.count() > 0:
-            current_thinking = str(thinking_btn.inner_text() or thinking_btn.get_attribute("aria-label") or "").strip()
-            thinking_map = {
-                "high": ["high", "높음"],
-                "medium": ["medium", "중간", "보통"],
-                "low": ["low", "낮음"],
-            }
-            targets = thinking_map.get(thinking_target.lower(), [thinking_target.lower()])
-            already_match = any(t in current_thinking.lower() for t in targets)
-            if not already_match:
-                log(f"Current thinking level is '{current_thinking}'. Switching to '{thinking_target}'...")
-                thinking_btn.evaluate("el => el.click()")
-                time.sleep(0.8)
-                switched_th = page.evaluate(
-                    """(targets) => {
-                        const items = Array.from(document.querySelectorAll(
-                            'button[role="menuitemradio"], button[role="menuitem"], [role="menuitemradio"], [role="menuitem"], mat-option, [role="option"]'
-                        ));
-                        const matchItem = items.find(el => {
-                            const txt = (el.innerText || '').trim().toLowerCase();
-                            return targets.some(t => txt.includes(t)) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-                        });
-                        if (matchItem) {
-                            (matchItem.querySelector('button') || matchItem).click();
-                            return true;
-                        }
-                        return false;
-                    }""", targets
-                )
-                if switched_th:
-                    time.sleep(0.5)
-                    log(f"Switched thinking level to: {thinking_target}")
-                else:
-                    log(f"Notice: Thinking option '{thinking_target}' not found in menu.")
-                    page.keyboard.press("Escape")
-            else:
-                log(f"Thinking level already set to: {current_thinking}")
-    except Exception as e:
-        log(f"Notice: Thinking level selection check skipped ({e})")
-
-
-def activate_deep_research_mode(page):
-    page.wait_for_selector('[role="textbox"]', timeout=30000)
-    ensure_pro_mode(page)
-
-    deselect_btn = page.locator(
-        '[data-test-id="deselect-drawer-item-gem-button"], button[aria-label*="Deep Research 선택 해제"], button[aria-label*="Deselect Deep Research"]'
-    )
-    dr_enabled_btn = page.locator(
-        'button:is(:has-text("Deep Research"), :has-text("심층 리서치"), :has-text("딥리서치")):not([aria-label*="선택 해제"]):not([aria-label*="Deselect"]):not([disabled]):not([aria-disabled="true"])'
-    )
-    if deselect_btn.count() == 0 or not deselect_btn.first.is_visible():
-        log("Activating Deep Research mode...")
-        tools_selector = 'button[aria-label="업로드 및 도구"], button[aria-label="Upload and tools"]'
-        page.wait_for_selector(tools_selector, timeout=20000)
-        tools_btn = page.locator(tools_selector).first
-
-        for _ in range(5):
-            if deselect_btn.count() > 0 and deselect_btn.first.is_visible():
-                break
-
-            more_btn = page.locator('[data-test-id="more-tools-button"]').first
-            dr_ready = dr_enabled_btn.count() > 0 and dr_enabled_btn.first.is_visible()
-            more_visible = more_btn.count() > 0 and more_btn.is_visible()
-
-            if not dr_ready and not more_visible:
-                tools_btn.evaluate("el => el.click()")
-                time.sleep(1.0)
-                more_visible = more_btn.count() > 0 and more_btn.is_visible()
-
-            if more_visible and not (dr_enabled_btn.count() > 0 and dr_enabled_btn.first.is_visible()):
-                more_btn.evaluate("el => el.click()")
-                time.sleep(1.0)
-
-            if dr_enabled_btn.count() > 0 and dr_enabled_btn.first.is_visible():
-                dr_enabled_btn.first.evaluate("el => el.click()")
-                for _ in range(6):
-                    time.sleep(0.5)
-                    if deselect_btn.count() > 0 and deselect_btn.first.is_visible():
-                        break
-                if deselect_btn.count() > 0 and deselect_btn.first.is_visible():
-                    log("Deep Research mode enabled successfully.")
-                    break
-
-            time.sleep(1.0)
-        else:
-            raise RuntimeError("Could not activate 'Deep Research' mode from the Tools menu.")
-    else:
-        log("Deep Research mode is already active.")
-
-
-def submit_prompt(page, prompt_text, raw_prompt=False):
-    mode_str = "exact/raw prompt" if raw_prompt else "prompt"
-    log(f"Entering {mode_str}: {prompt_text[:80]}{'...' if len(prompt_text) > 80 else ''}")
-    textbox = page.locator('[role="textbox"]').first
-    textbox.click()
-    page.keyboard.press("Control+A")
-    page.keyboard.press("Backspace")
-    # Insert exact prompt string without any modification
-    page.keyboard.insert_text(prompt_text)
-    time.sleep(0.6)
-
-    send_btn = page.locator(
-        'button[aria-label="메시지 보내기"], button[aria-label*="Send"], '
-        'button[aria-label*="보내기"], [data-test-id*="send"], '
-        'button:has(mat-icon[fonticon="send"]), button:has(mat-icon[data-mat-icon-name="send"]), '
-        'button:has(mat-icon[data-mat-icon-name="arrow_upward"])'
-    ).first
-    submitted = False
-    if send_btn.count() > 0 and send_btn.is_visible():
-        try:
-            send_btn.click(force=True)
-            time.sleep(0.5)
-            submitted = True
-        except Exception:
-            pass
-
-    # Ensure Angular/Quill form submission fires if real click failed or input remains
-    uq = page.locator("user-query")
-    if not submitted or uq.count() == 0 or (textbox.count() > 0 and (textbox.inner_text() or "").strip()):
-        textbox.focus()
-        page.keyboard.press("Enter")
-    log("Prompt submitted.")
-
-
-def stop_auto_confirm_fuse_and_expand_plan(page):
-    """Stop any countdown fuse on the confirmation card and expand '더보기' in research-steps."""
-    cancel_fuse = page.locator('[data-test-id="cancel-fuse-button"] button, [data-test-id="cancel-fuse-button"]').last
-    if cancel_fuse.count() > 0 and cancel_fuse.is_visible():
-        try:
-            cancel_fuse.click(force=True)
-            time.sleep(0.3)
-        except Exception:
-            pass
-
-    plan_el = page.locator('[data-test-id="research-steps"], .research-steps').last
-    if plan_el.count() > 0:
-        more_btns = plan_el.locator('button:has-text("더보기"), gem-button:has-text("더보기"), button:has-text("More")')
-        for i in range(more_btns.count()):
-            try:
-                more_btns.nth(i).click(force=True)
-                time.sleep(0.2)
-            except Exception:
-                pass
-        return plan_el.inner_text().strip()
-    return ""
-
-
-def wait_for_response_complete(page, expected_min_responses, timeout_sec=60):
-    """Wait until model-response count >= expected_min_responses and the last response has .response-footer.complete."""
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        done = page.evaluate(
-            """(minResp) => {
-                const resps = Array.from(document.querySelectorAll('model-response'));
-                if (resps.length < minResp) return false;
-                const last = resps[resps.length - 1];
-                const footerComplete = !!last.querySelector('.response-footer.complete');
-                const md = last.querySelector('.markdown');
-                const ariaBusy = md ? md.getAttribute('aria-busy') : 'true';
-                return footerComplete && ariaBusy === 'false';
-            }""",
-            expected_min_responses,
-        )
-        if done:
-            return True
-        time.sleep(0.8)
-    return False
-
-
-def is_generation_in_progress(page):
-    try:
-        stop_btn = page.locator(
-            'button[aria-label*="중지"], button[aria-label*="Stop"], '
-            'button[aria-label*="대답 생성 중지"], [data-mat-icon-name="stop"]'
-        ).first
-        if stop_btn.count() > 0 and stop_btn.is_visible():
-            return True
-        thinking = page.locator('thinking-overlay, [data-test-id="thinking"]')
-        if thinking.count() > 0 and thinking.first.is_visible():
-            return True
-        return False
-    except Exception:
-        return False
-
-
-def wait_for_new_plan(page, prev_plan_count=0, timeout_sec=300, new_chat_prompt=None):
-    """Wait until a new Research Plan card with an active confirm button appears. The conversation is pinned the
-    first time the url carries an id (a new chat gets one after the prompt is sent); the plan is read only there.
-    For a new chat (new_chat_prompt) that conversation must hold this run's prompt before the plan is touched."""
-    start_time = time.time()
-    last_reload_at = 0
-    conversation_id = conversation_id_from_url(_page_url(page))
-    while time.time() - start_time < timeout_sec:
-        elapsed = time.time() - start_time
-        if conversation_id:
-            assert_conversation(page, conversation_id, "plan wait")
-        else:
-            conversation_id = conversation_id_from_url(_page_url(page))
-
-        resp_el = page.locator("model-response").last
-        if resp_el.count() > 0:
-            resp_txt = resp_el.inner_text().strip()
-            if "도와드릴 수가 없습니다" in resp_txt or "단지 언어 모델일 뿐" in resp_txt:
-                raise RuntimeError(
-                    f"Gemini Web safety/keyword filter blocked the prompt: '{resp_txt}'. "
-                    "Avoid sensitive political/election keywords (e.g., '민주주의', '선거', '정치')."
-                )
-
-        current_plan_count = page.locator('[data-test-id="research-steps"], .research-steps').count()
-        active_confirm = page.locator(
-            '[data-test-id="confirm-button"]:not(.gem-button-disabled) button:not([disabled]), '
-            '[data-test-id="confirm-button"]:not(.gem-button-disabled), '
-            'button[aria-label="연구 시작"]:not([disabled]), '
-            'button[aria-label="Start research"]:not([disabled]), '
-            'button:has-text("연구 시작"):not([disabled]), '
-            'button:has-text("Start research"):not([disabled])'
-        )
-
-        if current_plan_count > prev_plan_count and active_confirm.count() > 0:
-            time.sleep(0.8)
-            # identity before the countdown cancel / plan expand: never touch another job's plan card
-            if new_chat_prompt is not None:
-                conversation_id = verify_new_chat_conversation(page, new_chat_prompt, "plan read")
-            else:
-                assert_conversation(page, conversation_id, "plan read")
-            plan_text = stop_auto_confirm_fuse_and_expand_plan(page)
-            assert_conversation(page, conversation_id, "plan read")
-            return {
-                "status": "plan_ready",
-                "url": page.url,
-                "plan": plan_text,
-                "plan_count": current_plan_count,
-            }
-
-        # When Gemini.exe runs hidden (--hide), revised Research Plan widgets on follow-up turns
-        # may stay visually on '조사 계획 생성 중' until the conversation page is reloaded.
-        # Do not reload while generation/thinking is actively in progress!
-        generating = is_generation_in_progress(page)
-        if not generating and elapsed >= 30 and elapsed - last_reload_at >= 45 and "/app/" in page.url:
-            last_reload_at = elapsed
-            log(f"Refreshing conversation state ({int(elapsed)}s elapsed, generation idle)...")
-            try:
-                page.reload(wait_until="domcontentloaded")
-                prevent_background_throttling(page)
-                page.wait_for_selector("model-response", timeout=15000)
-                time.sleep(4.0)
-            except Exception as e:
-                log(f"Reload recovery notice: {e}")
-            continue
-
-        time.sleep(1.5)
-
-    raise TimeoutError(f"Research Plan confirmation button did not appear within {timeout_sec}s.")
-
-
-def apply_plan_edit(page, edit_feedback, timeout_sec=300, conversation_id=None):
-    """Click '계획 수정' (edit-button), wait for edit prompt readiness, submit modification instructions, and wait for the revised plan.
-    With conversation_id, the page must be on that conversation before the click and before the feedback is typed."""
-    log_current_model_mode(page)  # model is locked at plan time; never switch mid-conversation
-    assert_conversation(page, conversation_id, "before edit click")
-    prev_plan_count = page.locator('[data-test-id="research-steps"], .research-steps').count()
-    prev_resp_count = page.locator("model-response").count()
-
-    edit_selectors = [
-        '[data-test-id="edit-button"]:not(.gem-button-disabled) button:not([disabled])',
-        '[data-test-id="edit-button"]:not(.gem-button-disabled)',
-        'button[aria-label="Edit plan"]:not([disabled])',
-        'button[aria-label="연구 계획 수정"]:not([disabled])',
-        '[data-test-id="edit-button"]',
-        'button:has-text("계획 수정"):not([disabled])',
-        'button:has-text("Edit plan"):not([disabled])',
-    ]
-    edit_btn = page.locator(", ".join(edit_selectors)).last
-
-    if edit_btn.count() > 0:
-        log("Clicking '계획 수정' (edit-button)...")
-        edit_btn.evaluate("el => el.click()")
-        # Clicking '계획 수정' triggers a canned turn ("연구 계획 수정" -> "현재 계획이에요. 변경하고 싶은 부분이 있나요?")
-        # Wait for that intermediate response to complete (.response-footer.complete) before submitting our modification prompt.
-        wait_for_response_complete(page, expected_min_responses=prev_resp_count + 1, timeout_sec=45)
-        time.sleep(0.8)
-
-    assert_conversation(page, conversation_id, "before typing feedback")
-    log(f"Submitting plan modification request: {edit_feedback}")
-    submit_prompt(page, edit_feedback, raw_prompt=True)
-    log("Waiting for revised Research Plan generation...")
-    return wait_for_new_plan(page, prev_plan_count=prev_plan_count, timeout_sec=timeout_sec)
-
-
-def confirm_current_plan(page):
-    """Click '연구 시작' (confirm-button) on the latest Research Plan."""
-    confirm_selectors = [
-        '[data-test-id="confirm-button"]:not(.gem-button-disabled) button:not([disabled])',
-        '[data-test-id="confirm-button"]:not(.gem-button-disabled)',
-        'button[aria-label="연구 시작"]:not([disabled])',
-        'button[aria-label="Start research"]:not([disabled])',
-        'button:has-text("연구 시작"):not([disabled])',
-        'button:has-text("Start research"):not([disabled])',
-    ]
-    confirm_btn = page.locator(", ".join(confirm_selectors)).last
-    if confirm_btn.count() == 0:
-        raise RuntimeError("No active '연구 시작' (confirm-button) found on the current page.")
-    log("Clicking '연구 시작' (Confirm Plan) to start Deep Research execution...")
-    confirm_btn.evaluate("el => el.click()")
-    time.sleep(2.0)
-
-
-def parse_hook_decision(raw_response):
-    """
-    Parse decision from hook stdout or caller agent stdin.
-    Accepted formats:
-      - JSON: {"action": "approve"} or {"action": "edit", "feedback": "..."}
-      - Text: "APPROVE" / "OK" / "YES"
-      - Text: "EDIT: <modification instructions>"
-      - Any other non-empty string is treated as modification instructions ("edit").
-    """
-    text = (raw_response or "").strip()
-    if not text:
-        return {"action": "approve", "feedback": ""}
-
-    if text.startswith("{") and text.endswith("}"):
-        try:
-            obj = json.loads(text)
-            act = str(obj.get("action", "")).lower().strip()
-            fb = str(obj.get("feedback") or obj.get("edit_prompt") or obj.get("plan") or "").strip()
-            if act in ("approve", "approved", "confirm", "start", "ok", "yes"):
-                return {"action": "approve", "feedback": ""}
-            return {"action": "edit", "feedback": fb}
-        except Exception:
-            pass
-
-    upper = text.upper()
-    if upper in ("APPROVE", "APPROVED", "CONFIRM", "START", "OK", "YES", "승인"):
-        return {"action": "approve", "feedback": ""}
-
-    if upper.startswith("EDIT:"):
-        return {"action": "edit", "feedback": text[5:].strip()}
-    if text.startswith("수정:"):
-        return {"action": "edit", "feedback": text[3:].strip()}
-
-    return {"action": "edit", "feedback": text}
-
-
-def run_plan_review_hook_loop(page, initial_plan_info, plan_hook_cmd=None, timeout_sec=120):
-    """
-    Hook & Loop executed when a Research Plan is provided:
-    1. Emits the generated plan to the caller agent (or executes --plan-hook command).
-    2. Receives verification result:
-       - If modification instructions are returned -> modifies the plan in Gemini, gets revised plan, and repeats verification.
-       - If approved -> exits the loop and starts Deep Research execution.
-    """
-    current_plan = initial_plan_info
-    iteration = 1
-
-    while True:
-        payload = {
-            "event": "on_plan_generated",
-            "iteration": iteration,
-            "url": current_plan["url"],
-            "plan": current_plan["plan"],
-        }
-
-        print("\n=== [PLAN_REVIEW_HOOK_START] ===", flush=True)
-        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
-        print("=== [PLAN_REVIEW_HOOK_END] ===\n", flush=True)
-
-        if plan_hook_cmd:
-            log(f"Executing plan hook command (iteration {iteration}): {plan_hook_cmd}")
-            proc = subprocess.run(
-                plan_hook_cmd,
-                input=json.dumps(payload, ensure_ascii=False),
-                text=True,
-                encoding="utf-8",
-                shell=True,
-                capture_output=True,
-            )
-            if proc.returncode != 0:
-                log(f"Warning: plan hook exited with code {proc.returncode}: {proc.stderr}")
-            decision = parse_hook_decision(proc.stdout)
-        else:
-            log(
-                f"[Iteration {iteration}] Waiting for caller agent plan review on stdin "
-                "(Send 'APPROVE' to start research, or 'EDIT: <수정 내용>' to revise the plan)..."
-            )
-            line = sys.stdin.readline()
-            if not line:
-                raise RuntimeError(
-                    "Stdin closed while waiting for plan review decision. "
-                    "Use manage_task(Action='send_input', Input='APPROVE\\n') or '--step plan/edit/approve'."
-                )
-            decision = parse_hook_decision(line)
-
-        if decision["action"] == "approve":
-            log(f"Plan approved at iteration {iteration}! Exiting review loop and starting research.")
-            confirm_current_plan(page)
-            return current_plan
-
-        feedback = decision["feedback"]
-        if not feedback:
-            log("Empty edit feedback received; treating as approval.")
-            confirm_current_plan(page)
-            return current_plan
-
-        log(f"[Iteration {iteration}] Plan revision requested by caller agent: {feedback}")
-        current_plan = apply_plan_edit(page, feedback, timeout_sec=timeout_sec)
-        iteration += 1
-
-
-_NAVIGATION_ERROR_MARKERS = ("Execution context was destroyed", "most likely because of a navigation",
-                             "Cannot find context with specified id", "Target page, context or browser has been closed")
-
-
-def evaluate_with_navigation_retry(page, script, arg=None, attempts=5):
-    """page.evaluate that tolerates the transient error raised when a poll lands while the
-    page is reloading/navigating (our own 60s freeze-recovery reload or Gemini's own)."""
-    for i in range(attempts):
-        try:
-            return page.evaluate(script, arg) if arg is not None else page.evaluate(script)
-        except Exception as e:
-            if not any(m in str(e) for m in _NAVIGATION_ERROR_MARKERS) or i == attempts - 1:
-                raise
-            log(f"Page navigating during evaluate; retrying ({i + 1}/{attempts - 1})...")
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-            except Exception:
-                pass
-            time.sleep(2.0)
-
-
-def wait_for_report_completion(page, timeout_sec=1200, expected_conversation_id=None):
-    """Wait for this conversation's Deep Research report and extract it. Fails closed (ConversationMismatch) when the
-    shared page leaves the conversation or the report panel shows another research; without expected_conversation_id
-    the conversation open at the start is pinned."""
-    log("Deep Research is running in the background. Monitoring progress...")
-    conversation_id = expected_conversation_id or conversation_id_from_url(_page_url(page))
-    research_title = ""
-    identity_misses = 0
-    start_time = time.time()
-    last_status = ""
-    stable_ticks = 0
-    last_len = 0
-    last_reload_time = time.time()
-
-    while time.time() - start_time < timeout_sec:
-        assert_conversation(page, conversation_id, "before poll")
-        state = evaluate_with_navigation_retry(page, r"""() => {
-            const isCardCompleted = !!document.querySelector('immersive-entry-chip gem-processing-card.completed');
-            const workingEl = document.querySelector('[data-test-id="remy-processing-state-agent-working"], remy-processing-state');
-
-            const thoughtHeaders = Array.from(document.querySelectorAll('[data-test-id="thought-header"]')).map(e => (e.innerText || '').trim()).filter(Boolean);
-            const thoughtBodies = Array.from(document.querySelectorAll('[data-test-id="thought-body"]')).map(e => (e.innerText || '').trim()).filter(Boolean);
-            const latestThought = thoughtHeaders.length > 0
-                ? `${thoughtHeaders[thoughtHeaders.length - 1]}: ${(thoughtBodies[thoughtBodies.length - 1] || '').slice(0, 80)}`
-                : (thoughtBodies[thoughtBodies.length - 1] || '').slice(0, 100);
-
-            const statusTextEl = document.querySelector('[data-test-id="remy-processing-state-text"], [data-test-id="processing-state-container-button"], [data-test-id="status-update-text"]');
-            const statusText = (statusTextEl ? (statusTextEl.innerText || '').trim().replace(/\s+/g, ' ') : '') || latestThought;
-
-            const chipEl = document.querySelector('immersive-entry-chip');
-            const chipText = chipEl ? (chipEl.innerText || '').trim().replace(/\s+/g, ' ') : '';
-            const isChipStillWriting = !isCardCompleted && (chipText.includes('작성 중') || chipText.includes('생성 중') || chipText.includes('Writing'));
-
-            const immersiveChipBtn = document.querySelector('immersive-entry-chip gem-processing-card, button[data-test-id="immersive-entry-chip-view-report-button"], immersive-entry-chip [data-test-id="open-button"] button, immersive-entry-chip');
-            const immersiveMsg = document.querySelector(
-                'deep-research-immersive-panel message-content, ' +
-                'deep-research-immersive-panel [data-test-id="message-content"], ' +
-                'deep-research-immersive-panel .markdown, ' +
-                '.deep-research-content .markdown'
-            );
-            const immersivePanel = document.querySelector('deep-research-immersive-panel');
-
-            let reportTextLen = 0;
-            if (immersiveMsg) {
-                reportTextLen = (immersiveMsg.innerText || '').trim().length;
-            } else if (immersivePanel && isCardCompleted) {
-                reportTextLen = (immersivePanel.innerText || '').trim().length;
-            }
-
-            const chipTitles = Array.from(document.querySelectorAll('immersive-entry-chip .card-title'))
-                .map(e => (e.innerText || '').trim().replace(/\s+/g, ' ')).filter(Boolean);
-            const panelTitleEl = document.querySelector('deep-research-immersive-panel h2.title-text, deep-research-immersive-panel .title-text');
-            const panelTitle = panelTitleEl ? (panelTitleEl.innerText || '').trim().replace(/\s+/g, ' ') : '';
-
-            return {
-                isCardCompleted,
-                hasWorkingIndicator: !!workingEl,
-                statusText,
-                chipText,
-                isChipStillWriting,
-                hasImmersiveChip: !!immersiveChipBtn,
-                hasImmersivePanel: !!immersivePanel,
-                reportTextLen,
-                chipTitles,
-                panelTitle
-            };
-        }""")
-        assert_conversation(page, conversation_id, "after poll")
-
-        pinned_before = research_title
-        research_title, problem = check_research_identity(state, research_title)
-        if research_title and not pinned_before:
-            log(f"Watching research '{research_title}' in conversation {conversation_id or 'unknown'}")
-        if problem:
-            identity_misses += 1
-            if identity_misses >= IDENTITY_GRACE_POLLS:
-                raise ConversationMismatch(f"Conversation mismatch (report panel) in conversation {conversation_id}: {problem}")
-            log(f"Notice: {problem}; reopening this conversation's research ({identity_misses}/{IDENTITY_GRACE_POLLS - 1})...")
-            stable_ticks = 0
-            open_research_panel(page, research_title)
-            time.sleep(2.0)
-            continue
-        identity_misses = 0
-        # never count a panel this conversation's chip cannot vouch for; keep waiting (and recovering) for the chip
-        unverified = panel_unverified(state, research_title)
-
-        status_line = f"{state['chipText']} | {state['statusText']}".strip(" |")
-        if status_line and status_line != last_status:
-            last_status = status_line
-            elapsed = int(time.time() - start_time)
-            log(f"[{elapsed}s] Progress: {status_line}")
-
-        if state["hasImmersiveChip"] and not state["hasImmersivePanel"]:
-            if research_title:
-                open_research_panel(page, research_title)
-            else:
-                try:
-                    chip = page.locator(
-                        'immersive-entry-chip gem-processing-card, button[data-test-id="immersive-entry-chip-view-report-button"], immersive-entry-chip'
-                    ).first
-                    if chip.count() > 0:
-                        chip.click(force=True)
-                        time.sleep(1.5)
-                except Exception:
-                    pass
-
-        if not unverified and state["reportTextLen"] > 400 and (state["isCardCompleted"] or not state["isChipStillWriting"]):
-            if state["reportTextLen"] == last_len:
-                stable_ticks += 1
-            else:
-                stable_ticks = 0
-                last_len = state["reportTextLen"]
-
-            if stable_ticks >= 1:
-                log(f"Deep Research report complete! ({state['reportTextLen']} chars)")
-                break
-        else:
-            stable_ticks = 0
-            last_len = state["reportTextLen"]
-            if time.time() - last_reload_time > 60:
-                last_reload_time = time.time()
-                log("Refreshing conversation state from server (60s background freeze recovery)...")
-                try:
-                    page.reload(wait_until="domcontentloaded")
-                    prevent_background_throttling(page)
-                except Exception as e:
-                    log(f"Reload recovery notice: {e}")
-                time.sleep(3.0)
-
-        time.sleep(2.0)
-    else:
-        raise TimeoutError(f"Deep Research did not finish within {timeout_sec} seconds.")
-
-    assert_conversation(page, conversation_id, "before extraction")
-    extracted = evaluate_with_navigation_retry(page, HTML_TO_MARKDOWN_JS)
-    assert_conversation(page, conversation_id, "after extraction")
-    research_title, problem = check_research_identity(extracted, research_title)
-    if not problem and panel_unverified(extracted, research_title):
-        problem = "the report panel is open but this conversation shows no research chip to match it"
-    if problem:
-        raise ConversationMismatch(f"Conversation mismatch (extraction) in conversation {conversation_id}: {problem}")
-    markdown = extracted.get("markdown", "").strip()
-    sources = extracted.get("sources", [])
-
-    if sources:
-        markdown += "\n\n---\n\n## 참고 출처 (Sources)\n\n"
-        for idx, src in enumerate(sources, 1):
-            markdown += f"{idx}. [{src['title']}]({src['url']})\n"
-
-    return {
-        "status": "completed",
-        "url": page.url,
-        "conversation_id": conversation_id,
-        "report_title": research_title or extracted.get("panelTitle") or "",
-        "markdown": markdown,
-        "sources_count": len(sources),
-    }
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Run Deep Research using the local Windows Gemini desktop app.")
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Run one Deep Research step on the local Windows Gemini desktop app "
+                                                 "(UI Automation on a hidden desktop).")
     parser.add_argument("--prompt", type=str, help="Research prompt/topic to investigate.")
     parser.add_argument("--prompt-file", type=str, help="Path to a UTF-8 file containing the exact research prompt.")
     parser.add_argument(
@@ -1223,44 +359,38 @@ def main():
     parser.add_argument("--output-spec", type=str, help="Custom <output_format> rules when --compose-xml is used.")
     parser.add_argument("--workspace-sources", type=str, help="Google Workspace (Drive/Gmail/Chat) entities to include in <context_and_scope>.")
     parser.add_argument("--allow-questions", action="store_true", help="Bypass interrogative question check in --edit-prompt.")
-    parser.add_argument("--output", type=str, help="Optional file path to save the resulting Markdown report.")
-    parser.add_argument(
-        "--review-plan",
-        action="store_true",
-        help="Enable the Plan Review Hook loop: returns the generated plan to the caller agent for verification/revision before starting research.",
-    )
-    parser.add_argument(
-        "--plan-hook",
-        type=str,
-        help="Optional shell command to run when a plan is generated. Receives plan JSON on stdin and outputs 'APPROVE' or 'EDIT: <instructions>'.",
-    )
+    parser.add_argument("--output", type=str, help="Optional file path to save the resulting Markdown (plan step: the plan).")
+    parser.add_argument("--review-plan", action="store_true",
+                        help="Ignored: the auto step never runs a plan review hook (plan -> approve -> report).")
+    parser.add_argument("--plan-hook", type=str,
+                        help="Ignored: the auto step never runs a plan review hook (plan -> approve -> report).")
     parser.add_argument(
         "--step",
-        choices=["auto", "plan", "edit", "approve"],
+        choices=["auto", "plan", "edit", "approve", "collect", "probe"],
         default="auto",
         help=(
             "Step-by-step loop control for caller agents: "
             "'plan' (generate plan and return to caller), "
             "'edit' (modify existing plan with --edit-prompt and return revised plan), "
             "'approve' (confirm current plan and execute Deep Research), "
+            "'collect' (fetch the report of a running research), "
+            "'probe' (read-only look at the conversation: start button state and url), "
             "'auto' (default full flow)."
         ),
     )
-    parser.add_argument(
-        "--edit-prompt",
-        type=str,
-        help="Modification instructions when using '--step edit'.",
-    )
-    parser.add_argument(
-        "--edit-prompt-file",
-        type=str,
-        help="Path to a UTF-8 file containing modification instructions when using '--step edit'.",
-    )
+    parser.add_argument("--edit-prompt", type=str, help="Modification instructions when using '--step edit'.")
+    parser.add_argument("--edit-prompt-file", type=str,
+                        help="Path to a UTF-8 file containing modification instructions when using '--step edit'.")
     parser.add_argument("--plan-only", action="store_true", help="Alias for '--step plan'.")
-    parser.add_argument("--resume-url", type=str, help="Resume an existing Deep Research conversation URL (or 'current').")
-    parser.add_argument("--timeout", type=int, default=1200, help="Max wait time in seconds for research completion (default: 1200).")
-    parser.add_argument("--show", action="store_true", help="Show the local Gemini desktop window instead of running hidden.")
-    args = parser.parse_args()
+    parser.add_argument("--resume-url", type=str, help="The job's Gemini conversation URL (edit / probe / approve / collect).")
+    parser.add_argument("--job-dir", type=str,
+                        help="The job directory (default: the current directory, where the relay runs the driver).")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S,
+                        help="Research wait budget in seconds when the relay gives no deadline (default: 4200); "
+                             "under the relay the wait fits its deadline.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Validate the arguments and print the step that would run as JSON, without touching Gemini.")
+    args = parser.parse_args(argv)
 
     if args.prompt_file:
         with open(args.prompt_file, "r", encoding="utf-8") as f:
@@ -1280,8 +410,10 @@ def main():
             args.edit_prompt = validate_edit_instructions(args.edit_prompt, allow_questions=bool(args.allow_questions))
         except ValueError as e:
             parser.error(str(e))
-    if args.step in ("auto", "plan") and not args.prompt and not args.resume_url:
-        parser.error("Either --prompt or --resume-url must be provided.")
+    if args.step in ("edit", "probe", "approve", "collect") and not args.resume_url:
+        parser.error(f"--resume-url (the job's conversation URL) is required when --step {args.step} is used.")
+    if args.step in ("plan", "auto") and not args.prompt:
+        parser.error(f"--prompt (or --prompt-file) is required when --step {args.step} is used.")
     if args.prompt and args.compose_xml and not args.raw_prompt and not has_full_xml_prompt_structure(args.prompt):
         args.prompt = build_structured_xml_prompt(
             objective=args.prompt,
@@ -1292,135 +424,594 @@ def main():
             workspace_sources=args.workspace_sources,
         )
         log("Composed 5-block XML Deep Research prompt.")
+    return args
 
-    app_info = ensure_gemini_running_with_cdp(port=CDP_PORT, hide=not args.show)
-    log(f"Local Gemini app ready via CDP ({app_info['cdp_url']}, status={app_info['status']})")
 
-    if sync_playwright is None:
-        raise RuntimeError("Playwright is not installed. Run: pip install playwright")
+# --------------------------------------------------------------------------- job files
+STATE_KEYS = frozenset({"step", "url", "cancel", "cards", "host_mode", "browser_pid", "at"})
 
-    with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(app_info["cdp_url"])
-        page = get_gemini_page(browser)
-        prevent_background_throttling(page)
 
-        # Conversation identity: an existing conversation is bound before anything is read or clicked;
-        # a new chat (plan / auto) is bound once Gemini gives it an id (wait_for_new_plan).
-        conversation_id = bind_conversation(page, args.resume_url) if args.resume_url else None
-        if conversation_id:
-            print(format_conversation_line(conversation_id, _page_url(page)), flush=True)
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
-        # Model lock: the model/thinking level is selected exactly once, in the new chat
-        # (activate_deep_research_mode -> ensure_pro_mode) before the prompt is sent.
-        # On an existing conversation (approve / collect / edit) only observe it.
-        if args.resume_url:
-            log_current_model_mode(page)
 
-        # Step mode 1: Edit an existing plan and return the revised plan to the caller agent
-        if args.step == "edit":
-            revised = apply_plan_edit(page, args.edit_prompt, conversation_id=conversation_id)
-            assert_conversation(page, conversation_id, "after edit")
-            print("\n=== [PLAN_REVIEW_HOOK_START] ===", flush=True)
-            print(json.dumps({"event": "on_plan_revised", **revised}, ensure_ascii=False, indent=2), flush=True)
-            print("=== [PLAN_REVIEW_HOOK_END] ===\n", flush=True)
+def valid_state(rec) -> bool:
+    """relay/driver_state.json schema: exactly STATE_KEYS with these types (agy cannot write the file, confine_hook
+    protects it; anything else is treated as absent)."""
+    return (isinstance(rec, dict) and set(rec) == STATE_KEYS
+            and rec["step"] in ("plan", "edit")
+            and isinstance(rec["url"], str) and bool(steps.CONVERSATION_RE.match(rec["url"]))
+            and rec["cancel"] in ("cancel_button", "edit_fallback", "reloaded")
+            and _is_int(rec["cards"]) and rec["cards"] >= 1
+            and rec["host_mode"] in ("D1", "D2")
+            and _is_int(rec["browser_pid"]) and rec["browser_pid"] > 0
+            and isinstance(rec["at"], (int, float)) and not isinstance(rec["at"], bool))
+
+
+class JobFiles:
+    """The job directory: job.json (read only) and the driver's own relay/driver_state.json, which carries the
+    previous plan/edit result (`cancel`, `cards`, `url`) and the job's pinned host mode to the next step. Nothing is
+    written unless the directory holds a job.json (a manual run elsewhere leaves no files behind)."""
+
+    def __init__(self, job_dir: Optional[str]):
+        self.dir = os.path.abspath(job_dir or os.getcwd())
+
+    def _read(self, rel: str) -> dict:
+        try:
+            with open(os.path.join(self.dir, rel), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def is_job(self) -> bool:
+        return os.path.isfile(os.path.join(self.dir, "job.json"))
+
+    def job_id(self) -> str:
+        jid = self._read("job.json").get("job_id")
+        return jid if isinstance(jid, str) and jid.strip() else os.path.basename(self.dir)
+
+    def state_present(self) -> bool:
+        return os.path.exists(os.path.join(self.dir, STATE_FILE))
+
+    def state(self) -> dict:
+        """The driver state, or {} when it is absent or does not match the schema exactly (valid_state)."""
+        rec = self._read(STATE_FILE)
+        return rec if valid_state(rec) else {}
+
+    def pinned_mode(self, host_record: Optional[dict]) -> Optional[str]:
+        """The mode this job must run on, failing closed (HostError DRIVER_STATE_MISMATCH) when the files disagree.
+
+        - job.json host_mode (written by deep_research.py) wins and must equal the driver state's mode;
+        - the driver state's mode must equal host.json's mode when host.json describes the instance the state
+          recorded (same browser_pid); a D1 pin that host.json cannot confirm is never trusted;
+        - a state file that is present but malformed pins D2 (never a downgrade to D1)."""
+        job_mode = self._read("job.json").get("host_mode")
+        job_mode = job_mode if job_mode in ("D1", "D2") else None
+        st = self.state()
+        if st:
+            mode = st["host_mode"]
+            if job_mode is not None and job_mode != mode:
+                raise gemini_host.HostError("DRIVER_STATE_MISMATCH", f"job.json pins {job_mode}, driver state says {mode}")
+            same = isinstance(host_record, dict) and host_record.get("browser_pid") == st["browser_pid"]
+            if same and host_record.get("mode") != mode:
+                raise gemini_host.HostError("DRIVER_STATE_MISMATCH",
+                                            f"driver state says {mode}, the instance it recorded runs {host_record.get('mode')}")
+            if not same and mode == "D1" and job_mode is None:
+                raise gemini_host.HostError("DRIVER_STATE_MISMATCH",
+                                            "the driver state pins D1 but no running instance confirms it; start a new job")
+            return mode
+        if self.state_present():
+            return job_mode or "D2"
+        return job_mode
+
+    def prev_cancel(self, url: str) -> Optional[str]:
+        """The previous plan/edit result's `cancel`, only when that state belongs to `url` (X2-A-14)."""
+        st = self.state()
+        return st["cancel"] if st and st["url"] == url else None
+
+    def save_state(self, **fields) -> None:
+        if not self.is_job():
             return
+        rec = dict(self.state())
+        rec.update(privacy.scrub(fields))
+        rec["at"] = time.time()
+        if not valid_state(rec):
+            raise ValueError("driver state does not match its schema")
+        path = os.path.join(self.dir, STATE_FILE)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, path)
 
-        confirm_locators = (
-            '[data-test-id="confirm-button"]:not(.gem-button-disabled) button:not([disabled]), '
-            '[data-test-id="confirm-button"]:not(.gem-button-disabled), '
-            'button[aria-label="연구 시작"]:not([disabled]), '
-            'button[aria-label="Start research"]:not([disabled]), '
-            'button:has-text("연구 시작"):not([disabled]), '
-            'button:has-text("Start research"):not([disabled])'
-        )
 
-        # Step mode 2: Approve the currently displayed plan and execute Deep Research
-        if args.step == "approve":
-            confirm_btn = page.locator(confirm_locators).last
-            if confirm_btn.count() > 0:
-                assert_conversation(page, conversation_id, "before start click")
-                confirm_current_plan(page)
-        elif args.resume_url:
-            confirm_btn = page.locator(confirm_locators).last
-            if confirm_btn.count() > 0:
-                assert_conversation(page, conversation_id, "before start click")
-                if args.review_plan or args.plan_hook:
-                    plan_text = stop_auto_confirm_fuse_and_expand_plan(page)
-                    run_plan_review_hook_loop(
-                        page,
-                        {"status": "plan_ready", "url": page.url, "plan": plan_text},
-                        plan_hook_cmd=args.plan_hook,
-                    )
-                else:
-                    confirm_current_plan(page)
-        else:
-            # Start a new Deep Research chat
-            new_chat_clicked = False
-            new_chat_loc = page.locator('button[aria-label*="새 채팅"], button[aria-label*="New chat"], a[aria-label*="새 채팅"], a[aria-label*="New chat"]')
-            for i in range(new_chat_loc.count()):
-                el = new_chat_loc.nth(i)
-                try:
-                    if el.is_visible():
-                        log("Clicking '새 채팅' (New chat)...")
-                        el.click()
-                        time.sleep(2.0)
-                        new_chat_clicked = True
-                        break
-                except Exception:
-                    pass
+# --------------------------------------------------------------------------- driver parts
+@dataclass
+class DriverParts:
+    """What a step needs. `host`: gemini_host.Host (lock / ensure / touch); `open_tree(session)` -> UiTree for that
+    instance (the real one switches this thread onto the hidden desktop first); `locs` / `step_config` default to
+    the bundled locators (+ the tool folder's locators.local.json) and default_step_config()."""
+    host: Any
+    open_tree: Callable[[Any], Any]
+    locs: Optional[dict] = None
+    step_config: Optional[steps.StepConfig] = None
 
-            if not new_chat_clicked and page.url.rstrip("/") != "https://gemini.google.com/app":
-                log("Opening new chat in local Gemini app...")
-                page.goto("https://gemini.google.com/app", wait_until="domcontentloaded")
-                time.sleep(3.0)
-            activate_deep_research_mode(page)
-            assert_fresh_new_chat(page)
-            submit_prompt(page, args.prompt, raw_prompt=args.raw_prompt)
-            plan_res = wait_for_new_plan(page, prev_plan_count=0, new_chat_prompt=args.prompt)
-            new_conversation_id = conversation_id_from_url(plan_res.get("url"))
-            if new_conversation_id:   # verified to hold this run's prompt: persist the binding now
-                print(format_conversation_line(new_conversation_id, plan_res.get("url")), flush=True)
 
-            print("\n--- [Research Plan] ---\n" + plan_res["plan"] + "\n-----------------------\n", flush=True)
+def step_deadline_s(default: int = RELAY_PLAN_DEADLINE) -> int:
+    """The relay's deadline for this driver run (relay_step passes it in DEADLINE_ENV; else `default`)."""
+    try:
+        value = int(os.environ.get(DEADLINE_ENV, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
-            # If --step plan, emit the hook payload and return immediately to caller agent
-            if args.step == "plan":
-                print("\n=== [PLAN_REVIEW_HOOK_START] ===", flush=True)
-                print(json.dumps({"event": "on_plan_generated", **plan_res}, ensure_ascii=False, indent=2), flush=True)
-                print("=== [PLAN_REVIEW_HOOK_END] ===\n", flush=True)
-                if args.output:
-                    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-                    with open(args.output, "w", encoding="utf-8") as f:
-                        f.write(f"# Research Plan\n\nURL: {plan_res['url']}\n\n{plan_res['plan']}\n")
-                return
 
-            # The new chat is this run's conversation from here on (auto): pin it before starting the research
-            conversation_id = conversation_id_from_url(plan_res.get("url"))
-            if not conversation_id:
-                raise ConversationMismatch(
-                    f"Conversation mismatch (new chat): the plan's page has no conversation id ({plan_res.get('url')!r}); not starting the research.")
-            assert_conversation(page, conversation_id, "before start click")
+def step_budget_s(cfg: steps.StepConfig, step: str) -> float:
+    """Worst-case wall time of a plan/edit step that ends in a stop: setup, the wait before the card wait (URL
+    bind for plan, Gemini's canned turn for edit), the card wait, cancel verify, the edit fallback's canned turn,
+    the second verify, and a stop_response wait."""
+    before = cfg.bind_timeout_s if step == "plan" else cfg.turn_timeout_s
+    return (SETUP_MARGIN_S + before + cfg.card_timeout_s + cfg.cancel_verify_s + cfg.turn_timeout_s
+            + cfg.cancel_verify_s + cfg.stop_timeout_s)
 
-            # If --review-plan or --plan-hook is enabled, enter the interactive verification/revision loop
-            if args.review_plan or args.plan_hook:
-                run_plan_review_hook_loop(page, plan_res, plan_hook_cmd=args.plan_hook)
-            else:
-                confirm_current_plan(page)
 
-        result = wait_for_report_completion(page, timeout_sec=args.timeout, expected_conversation_id=conversation_id)
-        if args.output:
-            out_path = os.path.abspath(args.output)
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            with open(out_path, "w", encoding="utf-8") as f:
-                f.write(result["markdown"])
-            log(f"Saved Markdown report ({len(result['markdown'])} chars) to: {out_path}")
+def research_budget_s(cfg: steps.StepConfig, step: str) -> float:
+    """Worst-case wall time of an approve / collect / auto step outside the research wait (cfg.max_wait_s): setup
+    (auto: the whole plan step budget), approve's progress check, the extraction, and one recovery's overrun when
+    the wait is long enough for a stall to trigger it."""
+    before = step_budget_s(cfg, "plan") if step == "auto" else SETUP_MARGIN_S
+    if step in ("approve", "auto"):
+        before += cfg.approve_verify_s
+    return before + EXTRACT_MARGIN_S + (RECOVERY_MARGIN_S if cfg.max_wait_s > cfg.stall_s else 0)
 
-        # provenance first, then the report: the relay accepts a report only with this line from the same run
-        print(format_report_provenance(result), flush=True)
-        print("\n=== DEEP RESEARCH REPORT START ===\n")
-        print(result["markdown"])
-        print("\n=== DEEP RESEARCH REPORT END ===\n")
+
+def default_step_config(step: str = "plan", deadline_s: Optional[int] = None,
+                        timeout_s: Optional[int] = None) -> steps.StepConfig:
+    """Step timeouts that fit inside the relay's deadline (which kills the driver).
+
+    plan / edit: the plan-card wait gets what is left after every other wait of the step, capped by
+    GEMINI_DR_PLAN_MAX_WAIT; DEADLINE_TOO_SHORT when less than MIN_CARD_WAIT_S would remain.
+    approve / collect / auto: the research wait (max_wait_s) gets what is left of the deadline (default when the
+    relay gives none: `timeout_s` + the relay's margin for that step) after research_budget_s; auto's plan part
+    gets the card wait of a plan step under RELAY_AUTO_PLAN_DEADLINE. stall_s and complete_hold_s stay the
+    StepConfig defaults. DEADLINE_TOO_SHORT when less than MIN_RESEARCH_WAIT_S would remain."""
+    cfg = steps.StepConfig(cancel_verify_s=5, ui_timeout_s=15, bind_timeout_s=60, turn_timeout_s=60,
+                           stop_timeout_s=60)
+    if step in RESEARCH_STEPS:
+        return _research_config(cfg, step, deadline_s, timeout_s)
+    if step not in ("plan", "edit"):
+        return cfg
+    deadline = step_deadline_s() if deadline_s is None else deadline_s
+    cfg.card_timeout_s = 0
+    left = deadline - step_budget_s(cfg, step)
+    if left < MIN_CARD_WAIT_S:
+        raise gemini_host.HostError("DEADLINE_TOO_SHORT", f"a {deadline}s relay deadline leaves {left:.0f}s for the plan card")
+    cfg.card_timeout_s = min(left, plan_max_wait_default())
+    return cfg
+
+
+def _research_config(cfg: steps.StepConfig, step: str, deadline_s: Optional[int],
+                     timeout_s: Optional[int]) -> steps.StepConfig:
+    timeout = DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s
+    default = timeout + (RELAY_AUTO_PLAN_DEADLINE if step == "auto" else RELAY_RESEARCH_MARGIN)
+    deadline = step_deadline_s(default) if deadline_s is None else deadline_s
+    if step == "auto":
+        cfg.card_timeout_s = 0
+        cfg.card_timeout_s = min(max(RELAY_AUTO_PLAN_DEADLINE - step_budget_s(cfg, "plan"), MIN_CARD_WAIT_S),
+                                 plan_max_wait_default())
+    cfg.max_wait_s = 0
+    left = deadline - research_budget_s(cfg, step)
+    if left > cfg.stall_s + RECOVERY_MARGIN_S:
+        left -= RECOVERY_MARGIN_S          # a recovery may start at stall_s: its overrun must fit too
+    elif left > cfg.stall_s:
+        left = cfg.stall_s                 # no room for a recovery: the hard cap ends the wait first
+    if left < MIN_RESEARCH_WAIT_S:
+        raise gemini_host.HostError("DEADLINE_TOO_SHORT", f"a {deadline}s relay deadline leaves {left:.0f}s for the research")
+    cfg.max_wait_s = left
+    return cfg
+
+
+def locator_override_path() -> Optional[str]:
+    """The one locator override file (spec R4, X2-A-7): `locators.local.json` in the tool folder (the folder of
+    host.json, %LOCALAPPDATA%\\agy-deep-research), read by the driver and by doctor alike. The script folder is never
+    read: the driver may run from a skill copy that setup made. None without LOCALAPPDATA (no override)."""
+    try:
+        return os.path.join(os.path.dirname(gemini_host.default_state_path()), "locators.local.json")
+    except ValueError:
+        return None
+
+
+def load_bundled_locators() -> dict:
+    from pathlib import Path
+    override = locator_override_path()
+    return locators.load_locators(Path(SCRIPT_DIR) / "locators.json", Path(override) if override else None)
+
+
+def default_stub(environ=None) -> str:
+    """The app's launcher stub (only ever started by gemini_host, never written to)."""
+    env = os.environ if environ is None else environ
+    base = env.get("LOCALAPPDATA", "")
+    if not base or not base.strip():
+        raise gemini_host.HostError("APP_NOT_INSTALLED", "LOCALAPPDATA is not set")
+    return os.path.join(base, "Google", "Gemini", "Gemini.exe")
+
+
+_GENERIC_ALL = 0x10000000
+
+
+def _switch_thread_desktop(name: str) -> None:
+    """OpenDesktopW(name) + SetThreadDesktop for the calling thread. Must run before comtypes is imported
+    (comtypes creates its hidden STA window on the thread's desktop at import)."""
+    gemini_host.refuse_in_sandbox()
+    if "comtypes" in sys.modules:
+        raise uia_backend.UiaUnavailable("order", "comtypes was imported before the desktop switch")
+    import ctypes
+    import ctypes.wintypes as wt
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.OpenDesktopW.restype = wt.HANDLE
+    u32.OpenDesktopW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.BOOL, wt.DWORD]
+    u32.SetThreadDesktop.restype = wt.BOOL
+    u32.SetThreadDesktop.argtypes = [wt.HANDLE]
+    handle = u32.OpenDesktopW(name, 0, False, _GENERIC_ALL)
+    if not handle:
+        raise gemini_host.HostError("HOST_DESKTOP_LOST", "the hidden desktop cannot be opened")
+    if not u32.SetThreadDesktop(handle):
+        raise OSError(ctypes.get_last_error(), "SetThreadDesktop failed")
+    # the handle stays open while this thread is on the desktop (the process exits after the step)
+
+
+def default_driver_factory(args) -> DriverParts:
+    """The real host (Win32HostOS) and UIA tree. Refused inside the test sandbox before anything is touched."""
+    gemini_host.refuse_in_sandbox()
+    if sys.platform != "win32":
+        raise uia_backend.UiaUnavailable("platform", "UI Automation is Windows only")
+    os_ = gemini_host.Win32HostOS()
+    cfg = gemini_host.HostConfig(stub=default_stub(), profile_dir=gemini_host.default_profile_dir())
+    host = gemini_host.Host(os_, cfg)
+
+    def open_tree(session):
+        _switch_thread_desktop(session.desktop)
+        com = uia_backend.load_com()
+        inst = [i for i in host.instances() if i.browser_pid == session.browser_pid]
+        if len(inst) != 1:
+            raise gemini_host.HostError("HOST_DESKTOP_LOST", "our Gemini instance is gone")
+        pids = frozenset(inst[0].pids)
+        return uia_backend.UiaTree(com, lambda pid: pid in pids)
+
+    return DriverParts(host=host, open_tree=open_tree)
+
+
+class _WatchedTree:
+    """UiTree proxy that prints the relay's action lines BEFORE the act that may change the conversation (fail
+    closed: an act that raised may still have happened): the first act after a non-empty set_value is the send
+    (`Prompt submitted.`); in an edit step an act before anything is typed is the `연구 계획 수정` click."""
+
+    def __init__(self, tree, step: str):
+        self._tree, self._step = tree, step
+        self.typed = self.prompt_sent = self.edit_clicked = False
+
+    def documents(self):
+        return self._tree.documents()
+
+    def desktop_root(self):
+        return self._tree.desktop_root()
+
+    def snapshot(self, doc_id):
+        return self._tree.snapshot(doc_id)
+
+    def act(self, node_id, pattern):
+        if self.typed and not self.prompt_sent:
+            self.prompt_sent = True
+            _say(LINE_PROMPT_SENT)
+        elif self._step == "edit" and not self.typed and not self.prompt_sent and not self.edit_clicked:
+            self.edit_clicked = True
+            _say(LINE_EDIT_CLICKED)
+        return self._tree.act(node_id, pattern)
+
+    def set_value(self, node_id, text):
+        self.typed = bool(text)
+        return self._tree.set_value(node_id, text)
+
+    def get_value(self, node_id):
+        return self._tree.get_value(node_id)
+
+
+@dataclass
+class StepRun:
+    args: Any
+    tree: Any
+    locs: dict
+    cfg: steps.StepConfig
+    job: JobFiles
+    session: Any
+    host: Any = None
+    meta_printed: bool = False
+
+
+def _hook_block(payload: dict) -> None:
+    _say(HOOK_START)
+    print(json.dumps(privacy.scrub(payload), ensure_ascii=False, indent=2), flush=True)
+    _say(HOOK_END)
+
+
+def _plan_payload(event: str, url: str, res: dict) -> dict:
+    return {"event": event, "status": "plan_ready", "url": url, "plan": res["plan_text"], "plan_count": res["cards"],
+            "cancel": res["cancel"]}
+
+
+def _thinking_candidates(wanted: Optional[str]) -> list:
+    if wanted is None or not str(wanted).strip():
+        return [None]
+    w = str(wanted).strip()
+    out = [w]
+    for words in THINKING_WORDS.values():
+        if w.casefold() in (x.casefold() for x in words):
+            out += [x for x in words if x.casefold() != w.casefold()]
+    return out
+
+
+def _select_mode(run: StepRun) -> str:
+    """The job's model (GEMINI_DR_MODE) and thinking level (GEMINI_DR_THINKING), chosen once in the new chat by the
+    names the menu shows now. A thinking word the menu does not show is retried in its other language."""
+    model = (os.environ.get("GEMINI_DR_MODE") or "").strip() or DEFAULT_MODEL
+    cands = _thinking_candidates(os.environ.get("GEMINI_DR_THINKING"))
+    for i, thinking in enumerate(cands):
+        try:
+            return steps.select_mode(run.tree, run.locs, run.cfg, model, thinking)
+        except steps.StepError as exc:
+            if exc.code == "MODEL_NOT_AVAILABLE" and exc.details.get("kind") == "thinking" and i + 1 < len(cands):
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
+def _new_plan(run: StepRun):
+    """The plan path of plan and auto: new chat, mode, Deep Research, prompt, send, `[CONVERSATION]`, the plan card
+    with its countdown cancelled, the driver state, the `--- [Research Plan] ---` block. -> (url, result)."""
+    tree, locs, cfg = run.tree, run.locs, run.cfg
+    doc = steps.ensure_fresh_chat(tree, locs, cfg)
+    mode = _select_mode(run)
+    log(f"Mode: {mode}")
+    steps.enable_deep_research(tree, locs, cfg)
+    steps.enter_prompt(tree, locs, cfg, doc, run.args.prompt)
+    url = steps.send_and_bind(tree, locs, cfg, doc)
+    _say(format_conversation_line(conversation_id_from_url(url), url))   # only now: the URL is bound
+    res = steps.wait_plan_and_cancel(tree, locs, cfg, url, 0)
+    run.job.save_state(step="plan", url=url, cancel=res["cancel"], cards=res["cards"], host_mode=run.session.mode,
+                       browser_pid=run.session.browser_pid)
+    _plan_block(res["plan_text"])
+    return url, res
+
+
+def step_plan(run: StepRun) -> None:
+    url, res = _new_plan(run)
+    _hook_block(_plan_payload("on_plan_generated", url, res))
+    if run.args.output:
+        out = os.path.abspath(run.args.output)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(privacy.scrub(f"# Research Plan\n\nURL: {url}\n\n{res['plan_text']}\n"))
+
+
+def step_edit(run: StepRun) -> None:
+    url = run.args.resume_url
+    steps.bind_conversation(run.tree, url, run.locs)   # nothing is acted on before the job's conversation is bound
+    _say(format_conversation_line(conversation_id_from_url(url), url))
+    prev = run.job.prev_cancel(url)
+    res = steps.edit_plan(run.tree, run.locs, run.cfg, url, run.args.edit_prompt, prev_cancel=prev)
+    run.job.save_state(step="edit", url=url, cancel=res["cancel"], cards=res["cards"], host_mode=run.session.mode,
+                       browser_pid=run.session.browser_pid)
+    _hook_block(_plan_payload("on_plan_revised", url, res))
+
+
+def step_probe(run: StepRun) -> None:
+    info = steps.probe_conversation(run.tree, run.locs, run.cfg, run.args.resume_url)
+    _say(json.dumps({"start_enabled": bool(info["start_enabled"]), "plan_cards": int(info["plan_cards"]),
+                     "research_started": bool(info["research_started"]), "url": info["url"]}, ensure_ascii=False))
+
+
+# -- approve / collect / auto: one path after the start (spec 11-9/10/12, 21.1, 23) -----------------------------
+def _write_atomic(path: str, text: str) -> None:
+    out = os.path.abspath(path)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = "%s.%d.tmp" % (out, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _switches(run: StepRun) -> Optional[list]:
+    """Allowed switch names on our browser's command line (gemini_host.Host.browser_switches); None if unreadable."""
+    try:
+        return run.host.browser_switches(run.session.browser_pid) if run.host is not None else None
+    except Exception:  # noqa: BLE001 - bookkeeping only, never fails the step
+        return None
+
+
+def _print_meta(run: StepRun, complete: bool, longest, recoveries, warnings: Optional[list] = None) -> None:
+    run.meta_printed = True
+    meta = {"host_mode": run.session.mode, "switches": _switches(run), "longest_no_change_s": longest,
+            "recoveries": list(recoveries or []),
+            # spec 23.2: the D1 fallback (no switches) is "research completion not verified"
+            "research_completion_verified": bool(complete) and run.session.mode != "D1"}
+    if warnings is not None:
+        meta["report_warnings"] = list(warnings)
+    print(META_PREFIX + json.dumps(privacy.scrub(meta), ensure_ascii=False), flush=True)
+
+
+def _progress(line: str) -> None:
+    """A wait progress line `[Ns] Progress: <text>` (steps scrubbed the text); the text is scrubbed again on its
+    own so the relay's PROGRESS_RE still matches the line."""
+    m = relay_step.PROGRESS_RE.search(line)
+    if m is None:
+        _say(line)
+        return
+    print("[%ss] Progress: %s" % (m.group(1), privacy.scrub(m.group(2))), flush=True)
+
+
+def _research_to_report(run: StepRun, url: str) -> None:
+    """Wait (never acts but for the one stall recovery), then extract and print the report of `url` only."""
+    tree, locs, cfg = run.tree, run.locs, run.cfg
+
+    def recover(u: str) -> bool:
+        return steps.recover_conversation(tree, locs, cfg, u)
+
+    try:
+        wait = steps.wait_research(tree, locs, cfg, url, _progress, recover)
+    except Exception as exc:
+        # wait_research puts its bookkeeping on every error it lets out (StepError details, else `wait_info`)
+        d = exc.details if isinstance(exc, steps.StepError) else (getattr(exc, "wait_info", None) or {})
+        _print_meta(run, False, d.get("longest_no_change_s"), d.get("recoveries"))
+        raise
+    try:
+        rep = steps.extract_report(tree, locs, cfg, url)
+        if run.args.output:
+            _write_atomic(run.args.output, rep["markdown"] + "\n")
+    except Exception:
+        _print_meta(run, wait.complete, wait.longest_no_change_s, wait.recoveries)
+        raise
+    log(f"Deep Research report complete ({len(rep['markdown'])} chars, {rep['stats'].get('headings', 0)} headings, "
+        f"{rep['stats'].get('links', 0)} links)")
+    _print_meta(run, wait.complete, wait.longest_no_change_s, wait.recoveries, rep["warnings"])
+    print(format_report_provenance(privacy.scrub({"conversation_id": conversation_id_from_url(url), "url": url,
+                                                  "report_title": rep["title"]})), flush=True)
+    print(REPORT_START, flush=True)
+    print(rep["markdown"], flush=True)   # scrubbed by extract_report (the --output file holds the same text)
+    print(REPORT_END, flush=True)
+
+
+def _approve_and_report(run: StepRun, url: str, expect_cards: int) -> None:
+    res = steps.approve(run.tree, run.locs, run.cfg, url, expect_cards=expect_cards,
+                        before_invoke=lambda: _say(LINE_CONFIRM))
+    _say(f"{LINE_MONITOR} (signal: {res.signal}, {res.waited_s}s after the start)")
+    _research_to_report(run, url)
+
+
+def _research_step(fn):
+    """approve / collect / auto print their one `[RESEARCH_META]` line on every exit: a failure before the wait
+    (PLAN_CARD_STALE, ALREADY_STARTED, RESEARCH_NOT_STARTED, a plan error of auto, ...) prints the fields known
+    by then (host_mode, switches) with research_completion_verified false, before the error record."""
+    def step(run: StepRun) -> None:
+        try:
+            fn(run)
+        except Exception:
+            if not run.meta_printed:
+                _print_meta(run, False, None, None)
+            raise
+    step.__name__ = fn.__name__
+    step.__doc__ = fn.__doc__
+    return step
+
+
+@_research_step
+def step_approve(run: StepRun) -> None:
+    url = run.args.resume_url
+    st = run.job.state()
+    if not st or st["url"] != url:   # only the plan this job reviewed (its plan/edit step's driver state)
+        raise steps.StepError("PLAN_CARD_STALE", {"reason": "no_reviewed_state"})
+    steps.bind_conversation(run.tree, url, run.locs)   # nothing is acted on before the job's conversation is bound
+    _say(format_conversation_line(conversation_id_from_url(url), url))
+    _approve_and_report(run, url, st["cards"])
+
+
+@_research_step
+def step_collect(run: StepRun) -> None:
+    url = run.args.resume_url
+    steps.bind_conversation(run.tree, url, run.locs)
+    _say(format_conversation_line(conversation_id_from_url(url), url))
+    _research_to_report(run, url)
+
+
+@_research_step
+def step_auto(run: StepRun) -> None:
+    url, res = _new_plan(run)   # no plan review hook: auto approves the plan it just made (spec 21.1)
+    _approve_and_report(run, url, res["cards"])
+
+
+# step name -> handler (a missing one is UIA_DRIVER_NOT_IMPLEMENTED, exit 3, nothing touched)
+STEP_HANDLERS = {
+    "plan": step_plan,
+    "edit": step_edit,
+    "probe": step_probe,
+    "approve": step_approve,
+    "collect": step_collect,
+    "auto": step_auto,
+}
+
+
+def _error(code: str, message: str = "", details: Any = None, stdout_record: Optional[dict] = None) -> int:
+    rc = exit_code_for(code)
+    rec = {"status": "error", "code": code}
+    if message:
+        rec["message"] = message
+    if details:
+        rec["details"] = details
+    rec = privacy.scrub(rec)
+    print(json.dumps(stdout_record if stdout_record is not None else rec, ensure_ascii=False), flush=True)
+    print(DRIVER_ERROR_PREFIX + json.dumps(dict(rec, exit_code=rc), ensure_ascii=False), file=sys.stderr, flush=True)
+    return rc
+
+
+def _describe(exc: BaseException):
+    """-> (code, message, details) of a failed step; messages and details are scrubbed by _error."""
+    if isinstance(exc, steps.StepError):
+        return exc.code, "", exc.details
+    if isinstance(exc, locators.LocatorMiss):
+        return exc.payload.get("code") or "UI_LOCATOR_MISS", "", exc.payload
+    if isinstance(exc, gemini_host.HostError):
+        return exc.code, exc.message, None
+    if isinstance(exc, gemini_host.HostRefused):
+        return "HOST_REFUSED", f"refused: {exc.reason}", None
+    if isinstance(exc, uia_backend.UiaUnavailable):
+        return "UIA_UNAVAILABLE", exc.hint, {"reason": exc.reason, "detail": exc.detail}
+    if isinstance(exc, locators.LocatorConfigError):
+        return "LOCATOR_CONFIG_ERROR", str(exc)[:300], None
+    if isinstance(exc, steps.BackendError):
+        return "UIA_BACKEND_ERROR", type(exc).__name__, getattr(exc, "stop_attempt", None)
+    return "DRIVER_ERROR", type(exc).__name__, None
+
+
+def main(argv=None, driver_factory=None):
+    args = parse_args(argv)
+    if args.dry_run:
+        print(json.dumps({"status": "dry_run", "step": args.step, "resume_url": args.resume_url,
+                          "prompt_chars": len(args.prompt or ""), "edit_prompt_chars": len(args.edit_prompt or "")},
+                         ensure_ascii=False), flush=True)
+        return 0
+    handler = STEP_HANDLERS.get(args.step)
+    if handler is None:
+        log(f"ERROR: the {args.step} step is not written for the UI Automation driver yet; nothing was run")
+        return _error("UIA_DRIVER_NOT_IMPLEMENTED", f"step {args.step}", stdout_record=DRIVER_NOT_IMPLEMENTED)
+    try:
+        parts = (driver_factory or default_driver_factory)(args)
+        # the timeouts first: a deadline too short for this step (DEADLINE_TOO_SHORT) never starts or adopts the app
+        cfg = parts.step_config if parts.step_config is not None else default_step_config(args.step,
+                                                                                          timeout_s=args.timeout)
+        job = JobFiles(args.job_dir)
+        with parts.host.lock():
+            session = parts.host.ensure(job.pinned_mode(parts.host.load_state()))
+            log(f"Gemini host ready: mode={session.mode} reason={session.reason or '-'}")
+            tree = _WatchedTree(parts.open_tree(session), args.step)
+            run = StepRun(args, tree, parts.locs if parts.locs is not None else load_bundled_locators(),
+                          cfg, job, session, parts.host)
+            try:   # bookkeeping only; before the step, so that a job's first one is never shown as an orphan instance
+                parts.host.touch(job.job_id())
+            except Exception as exc:  # noqa: BLE001
+                log(f"Warning: host.json was not updated ({type(exc).__name__})")
+            handler(run)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - every failure becomes one scrubbed error record
+        code, message, details = _describe(exc)
+        return _error(code, message, details)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

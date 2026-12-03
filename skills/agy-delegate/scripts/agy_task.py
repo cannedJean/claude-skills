@@ -155,13 +155,12 @@ DEEP_RESEARCH_FRAME = """You are acting strictly as the relay operator for Gemin
 Rules:
 - Work ONLY inside this directory: {workdir}
 - You must run ONLY the relay operator script using run_command:
-    python "{dr_dir}/scripts/relay_step.py" --job "{workdir}"
-  (or python relay_step.py --job "{workdir}" if relay_step.py is inside the work directory).
-  If the Gemini app CDP port is not ready, you may run:
-    python "{dr_dir}/scripts/patch_gemini_app.py"
+    {python} "{dr_dir}/scripts/relay_step.py" --job "{workdir}"
   Do NOT run any other shell commands. Shell chaining and redirection metacharacters are strictly blocked.
-- Do NOT edit or overwrite caller control files:
-  relay/request.json, prompt.md, goal.md, feedback_*.md, relay/result.json, relay/started.json.
+- Do NOT edit or overwrite caller control files: prompt.md, goal.md, feedback_*.md, job.json, and nothing at all
+  under relay/ (relay/request.json, relay/result.json, relay/started.json, relay/foreground.jsonl, relay/fg_*,
+  relay/driver_state.json, relay/report_<seq>.md, relay/conversation.json, relay/progress.jsonl): the relay
+  script writes there itself.
 - Do NOT craft custom prompts or alter research plans yourself.
 - When the relay step finishes, read relay/result.json (or relay/started.json in detached mode).
 - Report the structured outcome matching the required schema (status, step, code, url, plan_count, report_chars, sources_count, summary, notes).
@@ -178,10 +177,44 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
-def die(msg: str, code: int):
+def die(msg: str, code: int, /, **extra):
     log("ERROR: " + msg)
-    print(json.dumps({"status": "error", "exit_code": code, "message": msg}, ensure_ascii=False))
+    print(json.dumps({"status": "error", "exit_code": code, "message": msg, **extra}, ensure_ascii=False))
     sys.exit(code)
+
+
+STORE_PYTHON_RE = re.compile(r"[\\/]WindowsApps(?=[\\/\s]|$)", re.I)
+# what confine_hook.py refuses anywhere in a relay command line (DR_FORBIDDEN_CHARS), plus a quote inside a path
+HOOK_FORBIDDEN = "'^%!&|<>();`\r\n$\""
+
+
+def uses_store_python(exe: str) -> bool:
+    """A Microsoft Store Python, or a venv made from one (pyvenv.cfg names its home). Windows redirects the files it
+    creates under %LOCALAPPDATA% into a private folder: the relay's results would be invisible to every other process."""
+    texts = [exe, os.path.realpath(exe)]
+    with contextlib.suppress(OSError):
+        texts.append((Path(exe).parent.parent / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace"))
+    return any(STORE_PYTHON_RE.search(t) for t in texts)
+
+
+PYTHON_ON_PATH_HINT = ("make the `python` found first on PATH a python.org or Anaconda one (if one is there behind the "
+                       "Microsoft Store's, turning off the Store's `python` app execution alias is enough), then "
+                       "repeat; agy was not started")
+
+
+def relay_python() -> str:
+    """The interpreter agy is told to run relay_step.py with (deep_research.py calls this too, so both texts agy gets
+    agree): the bare name `python`, or, when that is a Store Python or nothing, the literal sys.executable, the only
+    path confine_hook.py accepts. ValueError when the hook would refuse that path, or when it would need quotes:
+    PowerShell and `cmd /c` do not run a quoted path, and agy could then fall back to the bare name."""
+    exe = sys.executable or ""
+    found = shutil.which("python")
+    if found and (not uses_store_python(found) or uses_store_python(exe)):   # a Store sys.executable is no better
+        return "python"
+    if not exe or any(c in HOOK_FORBIDDEN or c.isspace() or (ord(c) > 127 and c.lower() != c) for c in exe):
+        raise ValueError(f"`python` on PATH is missing or a Microsoft Store Python, and agy cannot run the relay with "
+                         f"the path of the running one: {exe!r}")
+    return exe
 
 
 def find_agy(explicit=None) -> str:
@@ -431,8 +464,8 @@ def agy_cmd(agy: str, prompt: str, workdir: Path, a, extra=None, stream: bool = 
     effort_val = getattr(a, "effort", None)
     if model_val:
         m_low = str(model_val).lower().strip()
-        if m_low in ("flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash"):
-            model_val = "gemini-3.8-flash"
+        if m_low in ("hydrogen", "flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash", "gemini-3.8-flash"):
+            model_val = f"gemini-4-hydrogen-{effort_val or 'high'}"
         elif m_low in ("pro", "argon", "pro 3.8", "gemini 4 argon", "gemini-4-argon"):
             model_val = "gemini-4-argon"
     for flag, val in (("--model", model_val), ("--effort", effort_val),
@@ -582,6 +615,13 @@ def cmd_run(a) -> int:
         if not task.strip().startswith("/"):
             task = f"/teamwork {task.strip()}"
 
+    relay_py = "python"
+    if is_dr and not a.bare:
+        try:
+            relay_py = relay_python()
+        except ValueError as e:
+            die(str(e), 3, code="RELAY_PYTHON_UNUSABLE", hint=PYTHON_ON_PATH_HINT)
+
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     workdir = Path(a.workdir).resolve() if a.workdir else (Path.cwd() / "agy_tasks" / stamp)
     if workdir == Path.home() or workdir.parent == workdir:
@@ -616,7 +656,8 @@ def cmd_run(a) -> int:
     if is_dr and not a.bare:
         dr_dir_str = str(dr_dir).replace("\\", "/")
         workdir_str = str(workdir).replace("\\", "/")
-        prompt = DEEP_RESEARCH_FRAME.format(workdir=workdir_str, dr_dir=dr_dir_str, task=task.strip(), inputs=inputs)
+        prompt = DEEP_RESEARCH_FRAME.format(workdir=workdir_str, dr_dir=dr_dir_str, python=relay_py,
+                                            task=task.strip(), inputs=inputs)
     elif a.bare or task.strip().startswith("/"):
         prompt = task.strip() + "\n" + inputs
     else:

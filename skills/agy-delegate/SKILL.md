@@ -138,12 +138,21 @@ Commands below are relative to this skill's directory (`scripts/agy_task.py`).
 - Under `--deep-research` confinement profile:
   - **Read tools**: permitted inside `<workdir>` and `AGY_CONFINE_DR_DIR`. Reading outside both is denied (`rule: "path"`).
   - **Write tools**: permitted only inside `<workdir>`. Writing to `AGY_CONFINE_DR_DIR` is strictly denied (`rule: "path"`).
-    Caller control files inside `<workdir>` (`relay/request.json`, `prompt.md`, `goal.md`, `feedback_*.md`,
-    `relay/result.json`, `relay/started.json`) are read-only to file tools (`rule: "protected"`).
-  - **Shell tools**: `run_command` is permitted only for clean Python execution of `relay_step.py --job <workdir>`
-    or `patch_gemini_app.py`. Shell chaining and redirection (`&&`, `;`, `|`, `>`, `<`, newlines, `` ` ``, `$()`)
-    and all other commands/scripts are blocked (`rule: "shell"`).
-  - **Browser & MCP tools**: unconditionally denied (`rule: "tool"`).
+    Caller control files inside `<workdir>` (`prompt.md`, `goal.md`, `feedback_*.md`, `job.json`, and every path under
+    `relay/`: `relay/request.json`, `relay/result.json`, `relay/started.json`, `relay/foreground.jsonl`, `relay/fg_*`,
+    `relay/driver_state.json`, `relay/report_<seq>.md`, `relay/conversation.json`, `relay/progress.jsonl`, the relay's
+    logs) are read-only to file tools (`rule: "protected"`). Why: the caller trusts them as the step's truth; a file
+    agy wrote could pass as a result, report or worker record, change the plan state the driver approves against, or
+    hide an R6 foreground violation. The relay's own writes come from its child processes, which the hook does not see.
+  - **Shell tools**: `run_command` is permitted only in the exact shape
+    `INTERP [FLAGS] <dr_dir>\scripts\relay_step.py --job <workdir>` (or `--job=<workdir>`): INTERP a bare
+    `python`/`python3`/`py` (optionally `.exe`) or `sys.executable`, FLAGS from `-u -B -E -s -S -O -OO`, nothing after
+    the work dir (no `--worker`: `relay_step.py` starts its own worker). A `relay_step.py` anywhere else is denied;
+    executable/script files, Python artefacts and `python*`/`py*` names in the work dir are read-only.
+    Shell chaining and redirection (`&&`, `;`, `|`, `>`, `<`, newlines, `` ` ``, `$()`), the characters
+    `'` `^` `%` `!` `(` `)` `$`, and all other commands/scripts are blocked (`rule: "shell"`).
+  - **Browser & MCP tools, and every tool the hook does not know**: denied (`rule: "tool"`); agy's own `finish` and
+    `manage_task` pass.
 
 ## Why these flags
 
@@ -163,9 +172,14 @@ file list; `stream-json` gives live progress on stderr.
   result.json     the JSON printed on stdout
   confine.jsonl   one line per tool call: tool, decision (ask/deny), rule, reason, paths
 
-<workdir>/relay/  (under --deep-research)
-  request.json    caller step request
-  started.json    detached worker process record
-  result.json     step result data
-  progress.jsonl  streamed execution progress log
+<workdir>/relay/  (under --deep-research; written only by the caller and relay_step.py, never by agy)
+  request.json       caller step request
+  started.json       detached worker process record
+  result.json        step result data
+  progress.jsonl     streamed execution progress log
+  conversation.json  the Gemini conversation the step bound
+  driver_state.json  the reviewed plan state the driver approves against
+  foreground.jsonl   R6 foreground tracer records (written by the caller's tracer)
+  report_<seq>.md    staged report
+  <step>_*           driver logs and the worker log
 ```

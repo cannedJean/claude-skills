@@ -31,6 +31,12 @@ Scenarios (via `FAKE_AGY_SCENARIO` env var, default `perfect`):
   auto_report_timeout worker pins its conversation, then fails with `REPORT_TIMEOUT`
   plan_owned          every job's plan lands on the same conversation (`shared_conv_777`)
   plan_no_id          `plan` returns a plan whose url names no conversation
+  no_sources_report   approve/auto/collect report passes the quality gate but cites no source (sources_count 0)
+  refusal_report      approve/auto/collect report is a headed refusal / error message with no sources
+  host_busy           every step fails with the driver's own `HOST_BUSY` record (exit 3, nothing typed or clicked)
+  host_busy_worker    the same for `approve`, written later by the detached worker
+  research_not_started  the worker clicked the start and saw no progress (`RESEARCH_NOT_STARTED`)
+  edit_fallback       `plan` had to stop the countdown through the edit button (cancel `edit_fallback`)
 """
 from __future__ import annotations
 
@@ -81,8 +87,23 @@ FOREIGN_PROGRESS = ("foreign_conversation", "foreign_progress_relay_error")
 FOREIGN_REPORT_MD = VALID_REPORT_MD.replace("Cloud-Native Vector Indexing", "FOREIGN Agent Sandboxing Strategy").strip() + "\n"
 
 
+NO_SOURCES_REPORT_MD = VALID_REPORT_MD.split("---")[0].strip() + "\n"
+REFUSAL_REPORT_MD = (
+    "# 응답\n\n죄송합니다. 이 요청은 도와드릴 수 없습니다. I can't help with that request. "
+    + "Please try a different topic or rephrase the research question. " * 6
+).strip() + "\n"
+
+
 def report_body(scenario: str) -> str:
+    if scenario == "no_sources_report":
+        return NO_SOURCES_REPORT_MD
+    if scenario == "refusal_report":
+        return REFUSAL_REPORT_MD
     return FOREIGN_REPORT_MD if scenario == "foreign_conversation" else VALID_REPORT_MD.strip() + "\n"
+
+
+def fake_sources_count(scenario: str) -> int:
+    return 0 if scenario in ("no_sources_report", "refusal_report") else 3
 
 
 def now_iso() -> str:
@@ -128,8 +149,13 @@ def pin_conversation(relay_dir: Path, req: dict, url: str) -> dict:
 
 
 def error_result(req: dict, code: str, message: str, **extra) -> dict:
-    return {"relay_version": 2, "step": req.get("step"), "seq": req.get("seq", 1), "status": "error", "code": code,
+    return {"relay_version": 3, "step": req.get("step"), "seq": req.get("seq", 1), "status": "error", "code": code,
             "message": message, "exit_code": 2, "finished_at": now_iso(), **extra}
+
+
+def host_busy(req: dict) -> dict:
+    return error_result(req, "HOST_BUSY", "another step holds the host lock", driver_record=True, prompt_sent=False,
+                        edit_button_clicked=False, confirm_clicked=False) | {"exit_code": 3}
 
 
 def run_bg_worker(job_dir: Path, scenario: str) -> int:
@@ -152,11 +178,19 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
 
     if scenario == "approve_page_moved_worker":   # refused before any click (confirm_clicked false)
         write_json_atomic(result_file, error_result(req, "CONVERSATION_MISMATCH",
-                                                    "the page did not settle on this job's conversation (it is on foreign_conv_999)",
+                                                    "the page does not show this job's conversation (it is on foreign_conv_999)",
                                                     confirm_clicked=False))
         return 0
 
+    if scenario == "host_busy_worker":
+        write_json_atomic(result_file, host_busy(req))
+        return 0
+
     pinned = pin_conversation(relay_dir, req, own_url(req, job_dir))
+    if scenario == "research_not_started":
+        write_json_atomic(result_file, error_result(req, "RESEARCH_NOT_STARTED", "no progress signal",
+                                                    driver_record=True, confirm_clicked=True, **pinned))
+        return 0
 
     delay = 0.35 if scenario == "long_running" else 0.03
     steps_progress = [
@@ -197,7 +231,7 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
     out_file.write_text(report_md, encoding="utf-8")
 
     res = {
-        "relay_version": 2,
+        "relay_version": 3,
         "step": step,
         "seq": seq,
         "status": "completed",
@@ -205,7 +239,7 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
         **report_provenance(req, job_dir, scenario),
         "report_file": str(out_file),
         "report_chars": len(report_md),
-        "sources_count": 3,
+        "sources_count": fake_sources_count(scenario),
         "elapsed_s": 92.4,
         "finished_at": now_iso(),
     }
@@ -260,7 +294,11 @@ def main(argv=None) -> int:
 
     dr_payload = None
 
-    if step == "plan":
+    if scenario == "host_busy":
+        dr_payload = host_busy(req)
+        write_json_atomic(result_file, dr_payload)
+
+    elif step == "plan":
         if scenario == "plan_timeout":
             dr_payload = error_result(req, "PLAN_TIMEOUT", "Research Plan confirmation button did not appear within 180s.")
         elif scenario == "safety":
@@ -274,7 +312,7 @@ def main(argv=None) -> int:
             url = {"plan_owned": SHARED_URL, "plan_no_id": "https://gemini.google.com/app"}.get(scenario, job_conversation_url(job_dir))
             pinned = pin_conversation(relay_dir, req, url) if scenario != "plan_no_id" else {}
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "plan",
                 "seq": seq,
                 "status": "plan_ready",
@@ -283,6 +321,7 @@ def main(argv=None) -> int:
                 **pinned,
                 "plan": plan_text,
                 "plan_count": 1,
+                "cancel": "edit_fallback" if scenario == "edit_fallback" else "cancel_button",
                 "plan_chars": len(plan_text),
                 "finished_at": now_iso(),
             }
@@ -305,7 +344,7 @@ def main(argv=None) -> int:
             )
             url = {"edit_foreign": FOREIGN_URL, "edit_no_id": "https://gemini.google.com/app"}.get(scenario, own_url(req, job_dir))
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "edit",
                 "seq": seq,
                 "status": "plan_revised",
@@ -313,6 +352,7 @@ def main(argv=None) -> int:
                 "url": url,
                 "plan": plan_text,
                 "plan_count": 2,
+                "cancel": "cancel_button",
                 "plan_chars": len(plan_text),
                 "finished_at": now_iso(),
             }
@@ -320,14 +360,16 @@ def main(argv=None) -> int:
 
     elif step in ("approve", "auto"):
         if step == "approve" and scenario == "plan_changed":
-            dr_payload = error_result(req, "PLAN_CHANGED", "the conversation does not match what the caller reviewed")
+            dr_payload = error_result(req, "PLAN_CHANGED", "the conversation does not match what the caller reviewed",
+                                      driver_started=False)
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "approve_page_moved":
             dr_payload = error_result(req, "CONVERSATION_MISMATCH",
-                                      "the page did not settle on this job's conversation (it is on foreign_conv_999)")
+                                      "the page does not show this job's conversation (it is on foreign_conv_999)")
             write_json_atomic(result_file, dr_payload)
         elif step == "approve" and scenario == "confirm_missing":
-            dr_payload = error_result(req, "CONFIRM_MISSING", "no active '연구 시작' button on the conversation")
+            dr_payload = error_result(req, "CONFIRM_MISSING", "no active '연구 시작' button on the conversation",
+                                      driver_started=False)
             write_json_atomic(result_file, dr_payload)
         else:
             proc = subprocess.Popen(
@@ -338,7 +380,7 @@ def main(argv=None) -> int:
                 stderr=subprocess.DEVNULL,
             )
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": step,
                 "seq": seq,
                 "status": "started",
@@ -351,7 +393,7 @@ def main(argv=None) -> int:
             write_json_atomic(started_file, dr_payload)
 
     elif step == "collect":
-        if scenario == "collect_would_start":
+        if scenario == "collect_would_start" and not req.get("start_clicked"):
             dr_payload = error_result(req, "COLLECT_WOULD_START",
                                       "the plan card still has an active '연구 시작' button: the research has not started")
             write_json_atomic(result_file, dr_payload)
@@ -362,7 +404,7 @@ def main(argv=None) -> int:
             out_file.write_text(report_md, encoding="utf-8")
             pinned = pin_conversation(relay_dir, req, own_url(req, job_dir))
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "collect",
                 "seq": seq,
                 "status": "completed",
@@ -370,7 +412,7 @@ def main(argv=None) -> int:
                 **report_provenance(req, job_dir, scenario),
                 "report_file": str(out_file),
                 "report_chars": len(report_md),
-                "sources_count": 3,
+                "sources_count": fake_sources_count(scenario),
                 "elapsed_s": 65.0,
                 "finished_at": now_iso(),
             }
@@ -399,6 +441,11 @@ def main(argv=None) -> int:
         "deep_research": dr_payload,
         "agy_invoked": invoked_info,
     }
+    confinement = os.environ.get("FAKE_AGY_CONFINEMENT")   # "off": the hook missed a tool call; "missing": no record
+    if confinement == "off":
+        summary["confinement"]["enabled"] = False
+    elif confinement == "missing":
+        del summary["confinement"]
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

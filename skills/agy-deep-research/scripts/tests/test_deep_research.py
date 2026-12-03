@@ -14,6 +14,7 @@ Covers:
 """
 from __future__ import annotations
 
+import sandbox  # noqa: F401  (must stay the first import: blocks real-app access)
 import contextlib
 import io
 import json
@@ -53,6 +54,22 @@ class DeepResearchTestBase(unittest.TestCase):
         self.out_dir = self.tmp_root / "outputs"
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.target_skill_dir = self.tmp_root / "gemini_skill_target"
+        # preflight requires the UIA driver venv with the pinned comtypes: a file layout only (never executed)
+        self.venv_dir = self.tmp_root / "venv"
+        site = self.venv_dir / "Lib" / "site-packages"
+        (site / "comtypes").mkdir(parents=True)
+        (site / "comtypes" / "__init__.py").write_text("", encoding="utf-8")
+        (site / "comtypes-1.4.11.dist-info").mkdir()
+        (self.venv_dir / "Scripts").mkdir()
+        (self.venv_dir / "Scripts" / "python.exe").write_bytes(b"")
+        # ... and an installed app (APP_NOT_INSTALLED otherwise): empty files in the SANDBOX %LOCALAPPDATA% only
+        base = os.environ["LOCALAPPDATA"]
+        assert "agy-dr-sandbox-" in base, base
+        app_root = Path(base) / "Google" / "Gemini"
+        (app_root / "app-1.2.3").mkdir(parents=True, exist_ok=True)
+        for exe in (app_root / "Gemini.exe", app_root / "app-1.2.3" / "Gemini.exe"):
+            if not exe.exists():
+                exe.write_bytes(b"")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_root, ignore_errors=True)
@@ -72,6 +89,7 @@ class DeepResearchTestBase(unittest.TestCase):
             "AGY_TASK": str(FAKE_AGY_DR),
             "AGY_DR_JOBS": str(self.jobs_dir),
             "AGY_DR_SKILL_DIR": str(self.target_skill_dir),
+            "AGY_DR_VENV": str(self.venv_dir),
             "AGY_DR_POLL_INTERVAL": "0.03",
             "FAKE_AGY_SCENARIO": scenario,
         })
@@ -102,21 +120,25 @@ class DeepResearchTestCase(DeepResearchTestBase):
         self.assertEqual(rc, 0, pf_before)
         self.assertEqual(pf_before["sync_status"], "missing_target")
 
-        # Run setup -> copies relay_step.py, run_deep_research.py, patch_gemini_app.py, and SKILL.md
+        # Run setup -> copies every BUNDLED_SCRIPTS file (relay, driver, UIA modules) and SKILL.md
         rc, st, _ = self.run_dr(["setup", "--target-dir", str(self.target_skill_dir)])
         self.assertEqual(rc, 0, st)
         self.assertEqual(st["status"], "ok")
         self.assertEqual(st["sync_status"], "in_sync")
-        self.assertEqual(len(st["copied"]), 4)
+        self.assertEqual(len(st["copied"]), 12)   # 11 bundled files + SKILL.md
         self.assertTrue((self.target_skill_dir / "scripts" / "relay_step.py").is_file())
         self.assertTrue((self.target_skill_dir / "scripts" / "run_deep_research.py").is_file())
-        self.assertTrue((self.target_skill_dir / "scripts" / "patch_gemini_app.py").is_file())
+        for name in ("gemini_host.py", "uitree.py", "privacy.py", "locators.py", "locators.json", "steps.py",
+                     "uia_backend.py", "report_md.py", "fg_tracer.py"):
+            self.assertTrue((self.target_skill_dir / "scripts" / name).is_file(), name)
+        for gone in ("patch_gemini_app.py", "chrome_launcher.py"):
+            self.assertFalse((self.target_skill_dir / "scripts" / gone).exists(), gone)
         self.assertTrue((self.target_skill_dir / "SKILL.md").is_file())
 
-        # Re-running setup reports all 4 files unchanged
+        # Re-running setup reports all 12 files unchanged
         rc, st2, _ = self.run_dr(["setup", "--target-dir", str(self.target_skill_dir)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(st2["unchanged"]), 4)
+        self.assertEqual(len(st2["unchanged"]), 12)
 
         # Modify one target file -> preflight detects out_of_sync, setup restores it
         (self.target_skill_dir / "SKILL.md").write_text("# modified\n", encoding="utf-8")
@@ -299,7 +321,7 @@ class DeepResearchTestCase(DeepResearchTestBase):
         self.assertEqual(meta["sources_count"], 3)
         self.assertEqual(len(meta["progress_highlights"]), 3)
         self.assertTrue(meta["confinement"]["enabled"])
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "high")
         self.assertEqual(meta["gemini_model"], "Pro")
         self.assertEqual(meta["gemini_thinking"], "high")
@@ -360,7 +382,7 @@ class DeepResearchTestCase(DeepResearchTestBase):
         meta = json.loads(Path(str(report_out) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["job_id"], "auto_job_01")
         self.assertGreaterEqual(meta["report_chars"], 400)
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "high")
         self.assertEqual(meta["gemini_model"], "Pro")
 
@@ -475,7 +497,7 @@ class ModelAndEffortNormalizationTestCase(unittest.TestCase):
         ]
         for alias in flash_aliases:
             with self.subTest(alias=alias):
-                self.assertEqual(normalize_agy_model(alias), "flash 3.8")
+                self.assertEqual(normalize_agy_model(alias), "hydrogen")
 
         # Pro aliases
         pro_aliases = [
@@ -603,14 +625,14 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--goal", "Compare cost-based and rule-based optimizers.",
         ])
         self.assertEqual(rc_def, 0)
-        self.assertEqual(res_def["agy_model"], "flash 3.8")
+        self.assertEqual(res_def["agy_model"], "hydrogen")
         self.assertEqual(res_def["agy_effort"], "high")
         self.assertEqual(res_def["gemini_model"], "Pro")
         self.assertEqual(res_def["gemini_thinking"], "high")
 
         job_file = self.jobs_dir / "job_cli_def" / "job.json"
         job_data = json.loads(job_file.read_text(encoding="utf-8"))
-        self.assertEqual(job_data["agy_model"], "flash 3.8")
+        self.assertEqual(job_data["agy_model"], "hydrogen")
         self.assertEqual(job_data["agy_effort"], "high")
         self.assertEqual(job_data["gemini_model"], "Pro")
         self.assertEqual(job_data["gemini_thinking"], "high")
@@ -648,7 +670,7 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--gemini-model", "아르곤",
         ])
         self.assertEqual(rc_ko, 0)
-        self.assertEqual(res_ko["agy_model"], "flash 3.8")
+        self.assertEqual(res_ko["agy_model"], "hydrogen")
         self.assertEqual(res_ko["agy_effort"], "low")
         self.assertEqual(res_ko["gemini_model"], "Argon")
 
@@ -752,13 +774,13 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--out", str(out_def),
         ])
         self.assertEqual(rc_def, 0)
-        self.assertEqual(res_def["agy_model"], "flash 3.8")
+        self.assertEqual(res_def["agy_model"], "hydrogen")
         self.assertEqual(res_def["agy_effort"], "high")
         self.assertEqual(res_def["gemini_model"], "Pro")
 
         job_dir_def = self.jobs_dir / "auto_def_job"
         inv_def = json.loads((job_dir_def / "relay" / "agy_invoked.json").read_text(encoding="utf-8"))
-        self.assertEqual(inv_def["model"], "flash 3.8")
+        self.assertEqual(inv_def["model"], "hydrogen")
         self.assertEqual(inv_def["effort"], "high")
 
         req_def = json.loads((job_dir_def / "relay" / "request.json").read_text(encoding="utf-8"))
@@ -766,7 +788,7 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
         self.assertEqual(req_def["env"]["GEMINI_DR_MODE"], "Pro")
 
         meta_def = json.loads(Path(str(out_def) + ".meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(meta_def["agy_model"], "flash 3.8")
+        self.assertEqual(meta_def["agy_model"], "hydrogen")
         self.assertEqual(meta_def["agy_effort"], "high")
         self.assertEqual(meta_def["gemini_model"], "Pro")
 
@@ -944,7 +966,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
 
         job_dir = self.jobs_dir / "multi_turn_job"
         job_json_1 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_1["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_1["agy_model"], "hydrogen")
         self.assertEqual(job_json_1["agy_effort"], "high")
         self.assertEqual(job_json_1["gemini_model"], "Pro")
 
@@ -953,7 +975,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         self.assertEqual(rc_plan, 0)
 
         job_json_2 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_2["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_2["agy_model"], "hydrogen")
         self.assertEqual(job_json_2["agy_effort"], "high")
         self.assertEqual(job_json_2["gemini_model"], "Pro")
 
@@ -967,7 +989,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         self.assertEqual(rc_edit, 0)
 
         job_json_3 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_3["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_3["agy_model"], "hydrogen")
         self.assertEqual(job_json_3["agy_effort"], "medium")
         self.assertEqual(job_json_3["gemini_model"], "Pro")
 
@@ -985,7 +1007,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         meta_path = Path(str(report_out) + ".meta.json")
         self.assertTrue(meta_path.is_file())
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "medium")
         self.assertEqual(meta["gemini_model"], "Pro")
         self.assertEqual(meta["gemini_thinking"], "high")
@@ -1190,13 +1212,13 @@ class PromptEngineeringAndGatesTestCase(DeepResearchTestBase):
         self.assertTrue(any("LOCAL_PATH_REFERENCE" in w for w in warnings))
         self.assertTrue(any("JSON_ONLY_OUTPUT_TRAP" in w for w in warnings))
 
-        # 2. Plan with Argon automatically extends default 180s deadline to 600s
+        # 2. Plan with Argon automatically extends the default plan deadline (960s) to 1200s
         rc_plan, _, _ = self.run_dr(["plan", "--job", "argon_warn_job"])
         self.assertEqual(rc_plan, 0)
         req_plan = json.loads((self.jobs_dir / "argon_warn_job" / "relay" / "request.json").read_text(encoding="utf-8"))
-        self.assertEqual(req_plan["deadline"], 600)
+        self.assertEqual(req_plan["deadline"], 1200)
 
-        # 3. Approve with Argon automatically extends default 900s timeout to 1800s
+        # 3. Approve with Argon uses ARGON_TIMEOUT (the same 4200s cap as the default: agy's print timeout bounds both)
         report_out = self.out_dir / "argon_report.md"
         rc_app, _, _ = self.run_dr([
             "approve",
@@ -1206,7 +1228,7 @@ class PromptEngineeringAndGatesTestCase(DeepResearchTestBase):
         ])
         self.assertEqual(rc_app, 0)
         req_app = json.loads((self.jobs_dir / "argon_warn_job" / "relay" / "request.json").read_text(encoding="utf-8"))
-        self.assertEqual(req_app["timeout"], 1800)
+        self.assertEqual(req_app["timeout"], 4200)
 
 
 FOREIGN_URL = "https://gemini.google.com/app/foreign_conv_999"
