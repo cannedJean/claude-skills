@@ -321,7 +321,7 @@ class DeepResearchTestCase(DeepResearchTestBase):
         self.assertEqual(meta["sources_count"], 3)
         self.assertEqual(len(meta["progress_highlights"]), 3)
         self.assertTrue(meta["confinement"]["enabled"])
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "high")
         self.assertEqual(meta["gemini_model"], "Pro")
         self.assertEqual(meta["gemini_thinking"], "high")
@@ -382,7 +382,7 @@ class DeepResearchTestCase(DeepResearchTestBase):
         meta = json.loads(Path(str(report_out) + ".meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["job_id"], "auto_job_01")
         self.assertGreaterEqual(meta["report_chars"], 400)
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "high")
         self.assertEqual(meta["gemini_model"], "Pro")
 
@@ -497,7 +497,7 @@ class ModelAndEffortNormalizationTestCase(unittest.TestCase):
         ]
         for alias in flash_aliases:
             with self.subTest(alias=alias):
-                self.assertEqual(normalize_agy_model(alias), "flash 3.8")
+                self.assertEqual(normalize_agy_model(alias), "hydrogen")
 
         # Pro aliases
         pro_aliases = [
@@ -625,14 +625,14 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--goal", "Compare cost-based and rule-based optimizers.",
         ])
         self.assertEqual(rc_def, 0)
-        self.assertEqual(res_def["agy_model"], "flash 3.8")
+        self.assertEqual(res_def["agy_model"], "hydrogen")
         self.assertEqual(res_def["agy_effort"], "high")
         self.assertEqual(res_def["gemini_model"], "Pro")
         self.assertEqual(res_def["gemini_thinking"], "high")
 
         job_file = self.jobs_dir / "job_cli_def" / "job.json"
         job_data = json.loads(job_file.read_text(encoding="utf-8"))
-        self.assertEqual(job_data["agy_model"], "flash 3.8")
+        self.assertEqual(job_data["agy_model"], "hydrogen")
         self.assertEqual(job_data["agy_effort"], "high")
         self.assertEqual(job_data["gemini_model"], "Pro")
         self.assertEqual(job_data["gemini_thinking"], "high")
@@ -670,7 +670,7 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--gemini-model", "아르곤",
         ])
         self.assertEqual(rc_ko, 0)
-        self.assertEqual(res_ko["agy_model"], "flash 3.8")
+        self.assertEqual(res_ko["agy_model"], "hydrogen")
         self.assertEqual(res_ko["agy_effort"], "low")
         self.assertEqual(res_ko["gemini_model"], "Argon")
 
@@ -774,13 +774,13 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
             "--out", str(out_def),
         ])
         self.assertEqual(rc_def, 0)
-        self.assertEqual(res_def["agy_model"], "flash 3.8")
+        self.assertEqual(res_def["agy_model"], "hydrogen")
         self.assertEqual(res_def["agy_effort"], "high")
         self.assertEqual(res_def["gemini_model"], "Pro")
 
         job_dir_def = self.jobs_dir / "auto_def_job"
         inv_def = json.loads((job_dir_def / "relay" / "agy_invoked.json").read_text(encoding="utf-8"))
-        self.assertEqual(inv_def["model"], "flash 3.8")
+        self.assertEqual(inv_def["model"], "hydrogen")
         self.assertEqual(inv_def["effort"], "high")
 
         req_def = json.loads((job_dir_def / "relay" / "request.json").read_text(encoding="utf-8"))
@@ -788,7 +788,7 @@ class ModelAndEffortCliOptionsTestCase(DeepResearchTestBase):
         self.assertEqual(req_def["env"]["GEMINI_DR_MODE"], "Pro")
 
         meta_def = json.loads(Path(str(out_def) + ".meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(meta_def["agy_model"], "flash 3.8")
+        self.assertEqual(meta_def["agy_model"], "hydrogen")
         self.assertEqual(meta_def["agy_effort"], "high")
         self.assertEqual(meta_def["gemini_model"], "Pro")
 
@@ -966,7 +966,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
 
         job_dir = self.jobs_dir / "multi_turn_job"
         job_json_1 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_1["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_1["agy_model"], "hydrogen")
         self.assertEqual(job_json_1["agy_effort"], "high")
         self.assertEqual(job_json_1["gemini_model"], "Pro")
 
@@ -975,7 +975,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         self.assertEqual(rc_plan, 0)
 
         job_json_2 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_2["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_2["agy_model"], "hydrogen")
         self.assertEqual(job_json_2["agy_effort"], "high")
         self.assertEqual(job_json_2["gemini_model"], "Pro")
 
@@ -989,7 +989,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         self.assertEqual(rc_edit, 0)
 
         job_json_3 = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        self.assertEqual(job_json_3["agy_model"], "flash 3.8")
+        self.assertEqual(job_json_3["agy_model"], "hydrogen")
         self.assertEqual(job_json_3["agy_effort"], "medium")
         self.assertEqual(job_json_3["gemini_model"], "Pro")
 
@@ -1007,7 +1007,7 @@ class ModelAndEffortPersistenceAndPropagationTestCase(DeepResearchTestBase):
         meta_path = Path(str(report_out) + ".meta.json")
         self.assertTrue(meta_path.is_file())
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        self.assertEqual(meta["agy_model"], "flash 3.8")
+        self.assertEqual(meta["agy_model"], "hydrogen")
         self.assertEqual(meta["agy_effort"], "medium")
         self.assertEqual(meta["gemini_model"], "Pro")
         self.assertEqual(meta["gemini_thinking"], "high")

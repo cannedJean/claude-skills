@@ -423,7 +423,7 @@ def fail_job(job_dir: Path, job: dict, res: dict, code: str, msg: str, exit_code
     die(msg, exit_code, code=code, job_id=job.get("job_id"), relay_result=res, **extra)
 
 
-DEFAULT_AGY_MODEL = "flash 3.8"
+DEFAULT_AGY_MODEL = "hydrogen"   # agy_task.py turns it into gemini-4-hydrogen-<effort>; default effort high
 DEFAULT_AGY_EFFORT = "high"
 DEFAULT_GEMINI_MODEL = "Pro"
 DEFAULT_GEMINI_THINKING = "high"
@@ -434,8 +434,8 @@ def normalize_agy_model(val: str | None) -> str:
         return DEFAULT_AGY_MODEL
     raw = str(val).strip()
     low = raw.lower()
-    if low in ("flash", "flash 3.8", "flash-3.8", "flash3.8", "3.8 flash", "3.8-flash", "플래시"):
-        return "flash 3.8"
+    if low in ("hydrogen", "flash", "flash 3.8", "flash-3.8", "flash3.8", "3.8 flash", "3.8-flash", "플래시"):
+        return "hydrogen"
     if low in ("pro", "pro 3.8", "pro-3.8", "pro3.8", "3.8 pro", "프로"):
         return "pro"
     return raw
@@ -504,8 +504,8 @@ def _add_model_options(parser: argparse.ArgumentParser) -> None:
         "--agy-model",
         dest="agy_model",
         default=None,
-        help="Antigravity model slug (default: 'flash 3.8', an alias of gemini-4-hydrogen-<effort>; aliases: flash, "
-             "flash 3.8, pro, custom slug)",
+        help="Antigravity model slug (default: 'hydrogen' = gemini-4-hydrogen-<effort>; aliases: hydrogen, "
+             "flash, pro, custom slug)",
     )
     parser.add_argument(
         "--agy-effort",

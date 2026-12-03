@@ -464,7 +464,7 @@ def agy_cmd(agy: str, prompt: str, workdir: Path, a, extra=None, stream: bool = 
     effort_val = getattr(a, "effort", None)
     if model_val:
         m_low = str(model_val).lower().strip()
-        if m_low in ("flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash", "gemini-3.8-flash"):
+        if m_low in ("hydrogen", "flash", "flash 3.8", "flash-3.8", "3.8 flash", "gemini 3.8 flash", "gemini-3.8-flash"):
             model_val = f"gemini-4-hydrogen-{effort_val or 'high'}"
         elif m_low in ("pro", "argon", "pro 3.8", "gemini 4 argon", "gemini-4-argon"):
             model_val = "gemini-4-argon"
