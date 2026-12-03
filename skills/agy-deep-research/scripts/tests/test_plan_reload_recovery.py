@@ -45,9 +45,11 @@ def with_link(state):
     return state
 
 
-def renamed(state, suffix="_x"):
-    """Every node id changes after a reload (UIA runtime ids)."""
+def renamed(state, suffix="_x", keep_doc=False):
+    """Every node id changes after a reload (UIA runtime ids); `keep_doc`: the document keeps its id."""
     for n in walk(doc_of(state)):
+        if keep_doc and n is doc_of(state):
+            continue
         n["id"] = n["id"] + suffix
     return state
 
@@ -164,6 +166,35 @@ class PlanReloadTests(unittest.TestCase):
         self.assertNotIn(("act", "plan1_edit_x", "invoke"), tree.actions)
 
 
+class LateCountdownTests(unittest.TestCase):
+    def test_countdown_that_renders_during_the_reloaded_verify_is_cancelled_at_once(self):
+        spec = plan_spec()
+        late = copy.deepcopy(spec["states"]["card"])
+        spec["states"]["late"] = renamed(with_link(late))                 # the countdown (plan1_cancel_x) appears
+        done = copy.deepcopy(spec["states"]["cancelled"])
+        spec["states"]["late_done"] = renamed(with_link(done))
+        spec["auto"] = [{"from": "reloaded", "to": "late", "after_snapshots": 1}]
+        spec["transitions"].append({"from": "late", "on": ["act", "plan1_cancel_x", "invoke"], "to": "late_done"})
+        clock = Clock()
+        tree = AutoTree(spec)
+        rec = FakeRecover(tree)
+        at = {}
+        real_act = tree.act
+
+        def act(node_id, pattern):
+            at.setdefault(node_id, clock.t)
+            return real_act(node_id, pattern)
+
+        tree.act = act
+        c = cfg(clock, card_timeout_s=710, poll_min_s=1.0, cancel_verify_s=30)
+        with mock.patch.object(steps, "recover_conversation", rec):
+            res = steps.wait_plan_and_cancel(tree, locs(), c, BOUND, 0)
+        self.assertEqual(res["cancel"], "cancel_button")
+        self.assertEqual(acts(tree), [("act", "plan1_cancel_x", "invoke")])
+        first_seen = res["recoveries"][0]["at"]
+        self.assertLess(at["plan1_cancel_x"] - first_seen, 5)          # not after the 30 s verify
+
+
 class EditReloadTests(unittest.TestCase):
     def spec(self):
         spec = load("plan_flow_edit_two_cards.json")
@@ -190,6 +221,27 @@ class EditReloadTests(unittest.TestCase):
         self.assertEqual(res["cancel"], "reloaded")
         self.assertEqual(res["plan_text"], KO_PLAN2)
         self.assertEqual(res["cards"], 2)
+        self.assertEqual(acts(tree), [("act", "plan1_edit", "invoke"), ("act", "b_send", "invoke")])
+
+    def test_failed_recovery_same_document_renamed_cards_old_card_is_not_new(self):
+        spec = self.spec()
+        st = copy.deepcopy(spec["states"]["edit_card"])
+        drop(st, "plan1_cancel", "turn_c2")              # only the reviewed card, its start disabled after the reload
+        spec["states"]["reloaded"] = renamed(with_link(st), keep_doc=True)
+        tree = AutoTree(spec)
+        rec = FakeRecover(tree, result=False)
+
+        def fake(tree_, locs_, cfg_, url):
+            rec.calls.append(url)
+            tree.state, tree._pending = "reloaded", None   # it did reload, then failed
+            return False
+
+        with mock.patch.object(steps, "recover_conversation", fake):
+            with self.assertRaises(steps.StepError) as cm:
+                steps.edit_plan(tree, locs(), cfg(Clock(), card_timeout_s=400, poll_min_s=1.0, stop_timeout_s=5),
+                                BOUND, "2번 단계를 빼 주세요.")
+        self.assertEqual(cm.exception.code, "PLAN_TIMEOUT")
+        self.assertEqual(len(rec.calls), 1)
         self.assertEqual(acts(tree), [("act", "plan1_edit", "invoke"), ("act", "b_send", "invoke")])
 
     def test_edit_after_a_reloaded_plan_invokes_plan_edit(self):

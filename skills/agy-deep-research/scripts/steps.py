@@ -44,12 +44,13 @@ Rules (spec section 11, Task 8 rulings):
   positive anchor (never while Gemini writes), the reply is not rendered (no model-response turn after the newest
   user-query turn, or the newest one has no named allowed descendant), the job's return link is visible now, and the
   card wait still has room for a whole recovery (_recovery_budget_s; the relay deadline never kills a reload). False ->
-  no second recovery (PLAN_TIMEOUT at the end); CONVERSATION_MISMATCH / UNEXPECTED_SURFACE propagate. Afterwards the
-  poll is re-bound and new cards are found by POSITION (start-holding turns at plan-control index >= the plan-control
-  count before the send), since node ids changed. A card first seen after the reload with an enabled start and no
-  countdown (measured: a reloaded card has none) is verified for cancel_verify_s (start enabled, no stop_response, no
-  research status/title/done phrase) and accepted with cancel "reloaded"; never the plan_edit stop. A reloaded card
-  that shows a countdown takes the normal stops; one whose start is disabled, or research progress, is
+  no second recovery (PLAN_TIMEOUT at the end); CONVERSATION_MISMATCH / UNEXPECTED_SURFACE propagate. After ANY
+  attempt (also a failed one, also with the same document id) the poll is re-bound and new cards are found by POSITION
+  (start-holding turns at plan-control index >= the plan-control count before the send), since node ids may have
+  changed. A card first seen after a SUCCESSFUL recovery with an enabled start and no countdown (measured: a reloaded
+  card has none) is verified for cancel_verify_s (start enabled, no stop_response, no research status/title/done
+  phrase) and accepted with cancel "reloaded"; never the plan_edit stop. A countdown that renders during that verify
+  is cancelled at once; a reloaded card that shows a countdown takes the normal stops; one whose start is disabled, or research progress, is
   UNREVIEWED_START. Result and wait errors carry `recoveries: [{at, why: "reply_not_rendered", ok}]` (only when one
   ran).
 - Acts: only BackendError (pattern missing, element gone, COM/OS error) counts
@@ -934,6 +935,8 @@ def _verify(tree, poll: _Poll, cfg: StepConfig, turn_id: str, method: str,
         state = _card_state(c, turn_id)
         if state == "progress" or (research and _research_seen(c)):
             _unreviewed(tree, poll, cfg, c, method)
+        if research and _cancel_visible(c, turn_id):
+            return False, c   # a countdown rendered after all: the caller cancels it at once (the first stop)
         if state != "ok":
             ok = False
         if cfg.clock() >= deadline:
@@ -1016,23 +1019,23 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optiona
             return
         entry = {"at": round(now - start, 1), "why": "reply_not_rendered", "ok": False}
         recoveries.append(entry)
+        # after ANY attempt the page may have been reloaded (also by a recovery that then returned False, also with
+        # the same document id): node ids may have changed, so new cards are found by position from now on
+        holder["position"] = True
         entry["ok"] = bool(recover_conversation(tree, poll.locs, cfg, poll.url))   # MISMATCH/SURFACE propagate
         if entry["ok"]:
-            poll.doc_id = bind_conversation(tree, poll.url).id   # node ids changed: re-bound document
-            holder["recovered"] = True
+            poll.doc_id = bind_conversation(tree, poll.url).id   # re-bound document
+            holder["recovered"] = True   # a reload proven: a countdown-less card may be accepted as "reloaded"
             return
         # failed (no second recovery): keep waiting on the job's document if it is still (or again) there; if
         # the reload left another page, the next poll fails closed (CONVERSATION_MISMATCH)
         try:
-            doc_id = bind_conversation(tree, poll.url).id
+            poll.doc_id = bind_conversation(tree, poll.url).id
         except (StepError,) + BackendError:
             return
-        if doc_id != poll.doc_id:
-            poll.doc_id = doc_id
-            holder["recovered"] = True   # ids may have changed: new cards by position from now on
 
     def watch(c):
-        if holder.get("recovered"):
+        if holder.get("position"):
             turn = _watch(tree, poll, cfg, c, prev_cards, None, base)
         else:
             turn = _watch(tree, poll, cfg, c, prev_cards, prev_ids)
