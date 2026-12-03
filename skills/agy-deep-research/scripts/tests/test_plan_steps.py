@@ -774,18 +774,18 @@ class UnitTests(unittest.TestCase):
         for st in (closed, fresh_closed):
             for d in nodes({"states": {"s": st}}):
                 if d["id"] == "nav1":
-                    d["children"] = [{"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["invoke"]}]
+                    d["children"] = [{"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["expand", "collapse"]}]
         spec["states"]["start_closed"] = closed
         spec["states"]["fresh_closed"] = fresh_closed
         spec["state"] = "start_closed"
         spec["transitions"] += [
-            {"from": "start_closed", "on": ["act", "sb_open", "invoke"], "to": "start"},
+            {"from": "start_closed", "on": ["act", "sb_open", "expand"], "to": "start"},
             {"from": "fresh_hydrogen_std", "on": ["act", "sb_close", "invoke"], "to": "fresh_closed"},
         ]
         tree = AutoTree(spec)
         doc = steps.ensure_fresh_chat(tree, locs(), cfg())
         self.assertEqual(doc.value, FRESH)
-        self.assertEqual(acts(tree), [("act", "sb_open", "invoke"), ("act", "newchat", "invoke"),
+        self.assertEqual(acts(tree), [("act", "sb_open", "expand"), ("act", "newchat", "invoke"),
                                       ("act", "sb_close", "invoke")])
         self.assertEqual(tree.state, "fresh_closed")
 

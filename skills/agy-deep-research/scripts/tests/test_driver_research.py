@@ -118,7 +118,7 @@ MENU = {"id": "desk", "ct": "Pane", "name": "", "children": [
         {"id": "pm_file", "ct": "MenuItem", "name": "파일", "patterns": ["expand", "invoke"]},
         {"id": "pm_view", "ct": "MenuItem", "name": "보기", "patterns": ["expand", "invoke"]}]}]}
 RELOAD = {"id": "pm_reload", "ct": "MenuItem", "name": "새로고침 Ctrl+R", "patterns": ["invoke"]}
-SB_OPEN = {"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["invoke"]}
+SB_OPEN = {"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["expand", "collapse"]}
 
 
 def recovery_spec(stuck="r06", back="r10", links_after_s=0, back_url=BOUND, countdown=False):
@@ -167,7 +167,7 @@ def recovery_spec(stuck="r06", back="r10", links_after_s=0, back_url=BOUND, coun
         {"from": stuck, "on": ["act", "tb_menu", "invoke"], "to": "menu"},
         {"from": "menu", "on": ["act", "pm_view", "expand"], "to": "view"},
         {"from": "view", "on": ["act", "pm_reload", "invoke"], "to": "fresh", "after_snapshots": 1},
-        {"from": "fresh", "on": ["act", "sb_open", "invoke"], "to": "fresh_open"},
+        {"from": "fresh", "on": ["act", "sb_open", "expand"], "to": "fresh_open"},
         {"from": "fresh_links", "on": ["act", "conv_link", "invoke"], "to": target, "after_snapshots": 1},
     ]
     if links_after_s is not None:
@@ -176,7 +176,7 @@ def recovery_spec(stuck="r06", back="r10", links_after_s=0, back_url=BOUND, coun
 
 
 RECOVERY_ACTS = [("act", "tb_menu", "invoke"), ("act", "pm_view", "expand"), ("act", "pm_reload", "invoke"),
-                 ("act", "sb_open", "invoke"), ("act", "conv_link", "invoke"), ("act", "sb_close", "invoke")]
+                 ("act", "sb_open", "expand"), ("act", "conv_link", "invoke"), ("act", "sb_close", "invoke")]
 
 
 class ResearchHarness(DriverHarness):

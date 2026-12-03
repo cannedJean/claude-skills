@@ -43,7 +43,8 @@
                "ct": "Button",
                "name": "사이드바 열기",
                "patterns": [
-                "invoke"
+                "expand",
+                "collapse"
                ]
               },
               {

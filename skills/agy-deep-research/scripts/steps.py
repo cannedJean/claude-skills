@@ -72,7 +72,13 @@ Rules (spec section 11, Task 8 rulings):
   unmeasured, so never) and when the newest plan-control turn is not the newest card with an ENABLED plan_start, has
   a running countdown, or the plan-control turn count is not the reviewed one (PLAN_CARD_STALE). Then one Invoke of that start (no retry, `before_invoke` runs right before it) and a progress
   signal within approve_verify_s (else RESEARCH_NOT_STARTED).
-- wait_research (spec 11-10, 21.3, 23.2/23.3): reads the tree only (never acts, never refreshes by itself).
+- Return-link check (G4 fix 8, measured 2026-12-03: a closed sidebar leaves no conversation link in the tree): where a
+  recovery is decided (wait_research's stall, the plan/edit reload trigger, recover_conversation), a link that is not
+  visible while the sidebar is closed makes the step expand the sidebar once and look for the link for ui_timeout_s (URL
+  value only, names never read). Not there: collapsed again, no reload. There: the recovery runs and the sidebar is
+  collapsed again after it (best effort).
+- wait_research (spec 11-10, 21.3, 23.2/23.3): reads the tree only (never refreshes by itself); its only own act is that
+  single sidebar toggle at the recovery decision.
   Every poll re-binds the single document whose URL equals the job URL (else CONVERSATION_MISMATCH), enforces the
   privacy allow-list (else UNEXPECTED_SURFACE), and resolves the positive anchor `prompt_input` (else UI_LOCATOR_MISS),
   so progress of another conversation never counts and label drift fails fast. Progress signature = (allowed node
@@ -186,6 +192,10 @@ DEFAULT_CARD_PREFIX = "model-response-message-content"
 # maps COMError onto an OSError subclass). Only these count as "did not act"; anything else is a bug and
 # propagates.
 BackendError = (PatternNotSupported, LookupError, OSError)
+# The sidebar toggle: '사이드바 열기' has expand/collapse and no invoke (measured 2026-12-03, app 1.21.1). The patterns of
+# '사이드바 닫기' and '더보기' are unmeasured, so locators.json requires none for them.
+SIDEBAR_OPEN_PREFS = ("expand", "invoke")
+SIDEBAR_CLOSE_PREFS = ("collapse", "invoke")
 # fail-closed exits that invoke stop_response first when it is present (details get stop_invoked/stopped)
 STOP_FIRST_CODES = ("PLAN_TIMEOUT", "UI_TIMEOUT", "COUNTDOWN_NOT_CANCELLED")
 
@@ -563,7 +573,7 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
         side = _try(ctx, "sidebar_open")
         if not side:
             _new_chat_miss(ctx)
-        _act(tree, side[0], ("invoke", "expand"), "sidebar_open")
+        _act(tree, side[0], SIDEBAR_OPEN_PREFS, "sidebar_open")
         opened = True
         links = poll.until(cfg.ui_timeout_s, _new_chat_links, "new_chat", _new_chat_miss)
     link = next((n for n in links if "invoke" in n.patterns), links[0])
@@ -572,7 +582,7 @@ def ensure_fresh_chat(tree, locs: dict, cfg: StepConfig) -> Node:
     if opened:
         close = _try(ctx, "sidebar_close")
         if close:
-            _act(tree, close[0], ("invoke", "collapse"), "sidebar_close")
+            _act(tree, close[0], SIDEBAR_CLOSE_PREFS, "sidebar_close")
         ctx = poll.snap()
         if ctx.doc.value != FRESH_URL:
             raise StepError("CONVERSATION_MISMATCH", {"reason": "url_changed", "expected": FRESH_URL})
@@ -979,9 +989,10 @@ def _reply_unrendered(ctx: LocatorContext) -> bool:
 
 
 def _recovery_budget_s(cfg: StepConfig) -> float:
-    """Worst-case wall time of one recover_conversation: two menu waits, the reload and the re-bind, the return link
-    retry, the countdown watch (and its final read)."""
-    return 2 * cfg.ui_timeout_s + 2 * cfg.bind_timeout_s + RETURN_LINK_WAIT_S + 2 * cfg.cancel_verify_s
+    """Worst-case wall time of one recovery: the sidebar opened for the return link (by the caller and once more by
+    recover_conversation), two menu waits, the reload and the re-bind, the return link retry, the countdown watch (and
+    its final read)."""
+    return 4 * cfg.ui_timeout_s + 2 * cfg.bind_timeout_s + RETURN_LINK_WAIT_S + 2 * cfg.cancel_verify_s
 
 
 def _research_seen(ctx: LocatorContext) -> bool:
@@ -1011,12 +1022,31 @@ def _plan(tree, poll: _Poll, cfg: StepConfig, prev_cards: int, prev_ids: Optiona
     def maybe_recover(c) -> None:
         """Spec 11-8 (G4 fix 7): at most one reload recovery per card wait, only when the reply was not rendered
         for render_stall_s, Gemini is not writing (stop_response absent with its anchor), the return link is
-        visible and the recovery fits inside the card wait."""
+        visible (a closed sidebar is opened for it once per card wait) and the recovery fits inside the card wait."""
         now = cfg.clock()
+
+        def stalled(ctx) -> bool:
+            return _absent(ctx, "stop_response", "prompt_input") is True and _reply_unrendered(ctx)
+
         if (recoveries or now - start < cfg.render_stall_s or deadline - now < _recovery_budget_s(cfg)
-                or _absent(c, "stop_response", "prompt_input") is not True or not _reply_unrendered(c)
-                or not _return_link_visible(c, poll.url)):
+                or not stalled(c)):
             return
+        opened = False
+        if not _return_link_visible(c, poll.url):
+            if holder.get("sidebar_tried"):
+                return
+            holder["sidebar_tried"] = True
+            opened = _open_sidebar_for_link(tree, c, cfg, poll.url, stalled)   # ends at once when the reply renders
+            if not opened:
+                return
+            now = cfg.clock()
+        try:
+            recover_once(now)
+        finally:
+            if opened:
+                _close_sidebar(tree, poll.locs, poll.url)
+
+    def recover_once(now: float) -> None:
         entry = {"at": round(now - start, 1), "why": "reply_not_rendered", "ok": False}
         recoveries.append(entry)
         # after ANY attempt the page may have been reloaded (also by a recovery that then returned False, also with
@@ -1382,11 +1412,44 @@ def _return_link_visible(ctx: LocatorContext, url: str) -> bool:
     return bool(_return_links(ctx.doc, url))
 
 
+def _open_sidebar_for_link(tree, ctx: LocatorContext, cfg: StepConfig, url: str,
+                           still: Optional[Callable[[LocatorContext], bool]] = None) -> bool:
+    """The return link is not visible in `ctx`: if the sidebar is closed (`sidebar_open` resolves), expand it once and
+    look for the link for ui_timeout_s (by URL value only; the listed names are never read). True = the link is
+    visible now and the sidebar is left open: the caller closes it again after its recovery. False = no such button,
+    or no link: the sidebar is collapsed again (best effort). `still(ctx)` False ends the look (the plan wait: a card
+    that renders meanwhile must be cancelled at once). Raises CONVERSATION_MISMATCH / UNEXPECTED_SURFACE."""
+    side = _try(ctx, "sidebar_open")
+    if not side:
+        return False
+
+    def look():
+        try:
+            doc = tree.snapshot(bind_conversation(tree, url, ctx.locs).id)
+        except BackendError:
+            return None
+        if doc.value != url:
+            raise StepError("CONVERSATION_MISMATCH", {"reason": "url_changed", "expected": url, "actual": doc.value})
+        if still is not None and not still(LocatorContext(tree, doc, ctx.locs, privacy.allowed_ids(doc))):
+            return "ended"
+        return "visible" if _return_links(doc, url) else None
+
+    found = False
+    try:
+        if _try_act(tree, side[0], SIDEBAR_OPEN_PREFS, "sidebar_open"):
+            found = _wait_for(cfg, cfg.ui_timeout_s, look) == "visible"
+        return found
+    finally:
+        if not found:
+            _close_sidebar(tree, ctx.locs, url)
+
+
 def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                   on_progress: Optional[Callable[[str], None]] = None,
                   recover: Optional[Callable[[str], bool]] = None) -> WaitResult:
-    """Wait for the research of the bound conversation to complete (rules in the module doc). Never acts itself;
-    `recover(url)` (spec 11-12) is the only thing that may refresh, called at most once."""
+    """Wait for the research of the bound conversation to complete (rules in the module doc). Never acts itself,
+    except opening a closed sidebar once at the recovery decision (and closing it again); `recover(url)` (spec 11-12)
+    is the only thing that may refresh, called at most once."""
     reader = _BoundReader(tree, locs, cfg, url)
     start = cfg.clock()
     deadline = start + cfg.max_wait_s
@@ -1429,7 +1492,8 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                     raise StepError("RESEARCH_STALLED", info(reason="no_change_after_recovery"))
                 if recover is None:
                     raise StepError("RECOVERY_UNAVAILABLE", info(reason="no_recover"))
-                if not _return_link_visible(ctx, url):
+                opened = not _return_link_visible(ctx, url)
+                if opened and not _open_sidebar_for_link(tree, ctx, cfg, url):
                     raise StepError("RECOVERY_UNAVAILABLE", info(reason="return_link_not_visible"))
                 recovered = True
                 entry = {"at": round(now - start, 1), "why": "no_change", "no_change_s": round(now - last_change, 1),
@@ -1442,6 +1506,9 @@ def wait_research(tree, locs: dict, cfg: StepConfig, url: str,
                 except StepError as exc:   # CONVERSATION_MISMATCH after the reload: recorded, then re-raised
                     entry["error"] = exc.code
                     raise
+                finally:
+                    if opened:
+                        _close_sidebar(tree, locs, url)
                 if not entry["ok"]:
                     raise StepError("RESEARCH_STALLED", info(reason="recovery_failed"))
                 last_sig, last_change = None, cfg.clock()
@@ -1504,7 +1571,8 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     cancel_verify_s (a countdown that renders late is cancelled too) and fails (False) when a `취소` is still there.
     A failed recovery closes the app menu it opened (best effort).
 
-    Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3). Returns False
+    Nothing is refreshed unless the return link is visible in the bound document now (spec 21.3); a closed sidebar is
+    opened for that check first, and closed again at the end. Returns False
     when a step of the sequence cannot be done (menu or link missing, a backend error, the reload never shows the
     fresh chat, a countdown that cannot be cancelled); raises CONVERSATION_MISMATCH when the re-entry lands on any
     other URL or never re-binds, and UNEXPECTED_SURFACE when a document outside `surfaces_allowed` shows up. Callers:
@@ -1522,8 +1590,20 @@ def recover_conversation(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
 def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
     doc = bind_conversation(tree, url, locs)
     now = tree.snapshot(doc.id)
-    if now.value != url or not _return_links(now, url):
+    if now.value != url:
+        return False
+    opened = not _return_links(now, url)
+    if opened and not _open_sidebar_for_link(tree, LocatorContext(tree, now, locs, privacy.allowed_ids(now)), cfg, url):
         return False   # never reload without a way back
+    try:
+        return _reload_and_return(tree, locs, cfg, url)
+    finally:
+        if opened:
+            _close_sidebar(tree, locs, url)
+
+
+def _reload_and_return(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
+    """The reload itself; only _recover calls it, right after it saw the return link."""
     _act(tree, resolve("app_menu", _menu_ctx(tree, locs))[0], ("invoke", "expand"), "app_menu")
     view = _wait_for(cfg, cfg.ui_timeout_s, lambda: _try(_menu_ctx(tree, locs), "app_menu_view"))
     if not view:
@@ -1540,19 +1620,24 @@ def _recover(tree, locs: dict, cfg: StepConfig, url: str) -> bool:
         snap = _conversation_snapshot(tree)
         return snap if snap is not None and snap.value == FRESH_URL else None
 
-    page = _wait_for(cfg, cfg.bind_timeout_s, fresh)
-    if page is None:
+    if _wait_for(cfg, cfg.bind_timeout_s, fresh) is None:
         return False
     opened = False
-    side = _try(LocatorContext(tree, page, locs, privacy.allowed_ids(page)), "sidebar_open")
-    if side:
-        _act(tree, side[0], ("invoke", "expand"), "sidebar_open")
-        opened = True
 
     def link():
+        nonlocal opened
         snap = fresh()
-        found = _return_links(snap, url) if snap is not None else []
-        return found[0] if found else None
+        if snap is None:
+            return None
+        found = _return_links(snap, url)
+        if found:
+            return found[0]
+        if not opened:   # the toggle may render later than the fresh page itself
+            side = _try(LocatorContext(tree, snap, locs, privacy.allowed_ids(snap)), "sidebar_open")
+            if side:
+                _act(tree, side[0], SIDEBAR_OPEN_PREFS, "sidebar_open")
+                opened = True
+        return None
 
     target = _wait_for(cfg, RETURN_LINK_WAIT_S, link)
     if target is None:
@@ -1637,13 +1722,16 @@ def _close_app_menu(tree, locs: dict) -> None:
 
 
 def _close_sidebar(tree, locs: dict, url: Optional[str] = None) -> None:
-    """Best effort: put the sidebar back the way the recovery found it (closed)."""
-    snap = _conversation_snapshot(tree)
+    """Best effort (never raises a BackendError): put the sidebar back the way the recovery found it (closed)."""
+    try:
+        snap = _conversation_snapshot(tree)
+    except BackendError:
+        return
     if snap is None or (url is not None and snap.value != url):
         return
     close = _try(LocatorContext(tree, snap, locs, privacy.allowed_ids(snap)), "sidebar_close")
     if close:
-        _try_act(tree, close[0], ("invoke", "collapse"), "sidebar_close")
+        _try_act(tree, close[0], SIDEBAR_CLOSE_PREFS, "sidebar_close")
 
 
 def extract_report(tree, locs: dict, cfg: StepConfig, url: str) -> dict:

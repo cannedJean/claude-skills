@@ -43,7 +43,8 @@
                "ct": "Button",
                "name": "Open sidebar",
                "patterns": [
-                "invoke"
+                "expand",
+                "collapse"
                ]
               },
               {

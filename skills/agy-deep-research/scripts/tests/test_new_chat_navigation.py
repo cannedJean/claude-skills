@@ -29,7 +29,7 @@ def closed_sidebar_spec(evil=None):
         for d in nodes({"states": {"s": st}}):
             if d["id"] == "nav1":
                 d["children"] = [
-                    {"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["invoke"]},
+                    {"id": "sb_open", "ct": "Button", "name": "사이드바 열기", "patterns": ["expand", "collapse"]},
                 ]
     if evil is not None:
         for d in nodes({"states": {"s": closed}}):
@@ -39,7 +39,7 @@ def closed_sidebar_spec(evil=None):
     spec["states"]["fresh_closed"] = fresh_closed
     spec["state"] = "start_closed"
     spec["transitions"] += [
-        {"from": "start_closed", "on": ["act", "sb_open", "invoke"], "to": "start"},
+        {"from": "start_closed", "on": ["act", "sb_open", "expand"], "to": "start"},
         {"from": "fresh_hydrogen_std", "on": ["act", "sb_close", "invoke"], "to": "fresh_closed"},
     ]
     return spec
