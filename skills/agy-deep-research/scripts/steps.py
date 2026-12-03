@@ -169,8 +169,7 @@ Error codes (StepError.code; "started?" = may research have started):
                            sent; approve: no when raised by the first read (before the Invoke), possible when raised
                            by a read after the Invoke (collect later, never approve again); wait: YES (collect later)
 approve, after its single Invoke, can raise only: CONVERSATION_MISMATCH and UNEXPECTED_SURFACE (from the re-bound
-reads), a BackendError re-raised once cfg.backend_retries consecutive read failures are used up (also one raised by
-the report_panel scope lookup inside a read, which is not retried), GEMINI_ERROR_RESPONSE and RESEARCH_NOT_STARTED:
+reads), a BackendError re-raised once cfg.backend_retries consecutive read failures are used up, GEMINI_ERROR_RESPONSE and RESEARCH_NOT_STARTED:
 research may have started in every one of them, so the caller collects later and never approves again.
 LocatorMiss (UI_LOCATOR_MISS payload) is raised for label drift; during the plan wait it may carry stop_invoked.
 """

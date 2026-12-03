@@ -530,7 +530,7 @@ class RelayLogScrubTestCase(unittest.TestCase):
                     f"sys.stderr.write({('RuntimeError: ' + self.SECRET + chr(10))!r}); sys.stderr.flush()\n")
         out, err = os.path.join(self.relay_dir, "plan_1.stdout.txt"), os.path.join(self.relay_dir, "plan_1.stderr.txt")
         prog = os.path.join(self.relay_dir, "progress.jsonl")
-        run = relay_step.run_driver([sys.executable, script], self.job, out, err, 60, True, progress_path=prog)
+        run = relay_step.run_driver([sys.executable, script], self.job, out, err, 60, progress_path=prog)
         return run, out, err, prog
 
     def test_driver_logs_are_written_scrubbed(self) -> None:

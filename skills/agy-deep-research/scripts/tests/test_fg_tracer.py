@@ -207,7 +207,7 @@ class FgTracerTests(unittest.TestCase):
         fake.fg = (600, 60)
         t.sample()
         fg = [r for r in recs if r["event"] == "foreground"]
-        self.assertEqual([r["image"] for r in fg], ["explorer.exe", "chrome.exe"])
+        self.assertEqual([r["image"] for r in fg], ["<other>", "<other>"])   # never which program the user opened
         for r in recs:
             for v in r.values():
                 self.assertIsInstance(v, (str, bool, int, float))

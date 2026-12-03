@@ -54,7 +54,7 @@ The research wait reads the tree only; it never refreshes while progress (node c
 | `RECOVERY_UNAVAILABLE` | `stall_s` (3600 s) without change, and the job's return link (a sidebar link whose url equals the job's) is not visible now, also after opening a closed sidebar; nothing refreshed | Collect later |
 | `RESEARCH_STALLED` | No change for `stall_s` again after the one recovery (app menu reload, back through that link), or the recovery failed | Collect later; if the app was left on a new chat, see below |
 
-**A failed recovery can leave the app on a new chat (`/app`).** The reload always goes there first, and the way back may fail. Then every later `collect` of this job ends with `CONVERSATION_MISMATCH`, and repeating it does not help: no step opens the conversation again. The research itself is not lost, it keeps running on Gemini's side. Tell the user to read it in their own Gemini history: the job's `url`, in the account the hidden instance is signed in to.
+**A failed recovery can leave the app on a new chat (`/app`)**; the result then says `details.left_conversation: true`. The reload always goes there first, and the way back may fail. Then every later `collect` of this job ends with `CONVERSATION_MISMATCH`, and repeating it does not help: no step opens the conversation again. The research itself is not lost, it keeps running on Gemini's side. Tell the user to read it in their own Gemini history: the job's `url`, in the account the hidden instance is signed in to.
 
 The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's margins (the default 4200 s does). Every result reports `longest_no_change_s` and `recoveries`. A research keeps running on Gemini's side after the wait ends; `collect` binds the same conversation as long as the hidden instance still shows it (no other job, no `app close`).
 
@@ -68,7 +68,7 @@ The stall branch exists only when `--timeout` exceeds `stall_s` plus the step's 
 | `OUTPUT_NOT_CLEARED` | A file already at the staged report path could not be moved aside; the driver did not start | Report it (something holds the file). After `collect`: collect again once it is free. After `approve` / `auto`: `plan` again or a new job |
 | `WORKER_DIED` | The worker exited without a result | Collect later |
 | `STREAM_TIMEOUT` | `deep_research.py` waited `--timeout` for the worker | `status`, then collect later |
-| `NO_RELAY_RESULT` | agy produced no result (`agy_rc`) | `preflight` (agy signed in?), repeat once |
+| `NO_RELAY_RESULT` | agy produced no result (`agy_rc`) | `preflight` (agy signed in?). A `plan` or `collect` can be repeated once; after `edit` the job is in `error`: `plan` again or a new job |
 | `--effort is not supported for model` from agy | A raw friendly model name reached `agy.exe` | Pass the model through `deep_research.py`, or use a slug `agy models` lists, such as `gemini-4-hydrogen-high` |
 
 ## Host and instance

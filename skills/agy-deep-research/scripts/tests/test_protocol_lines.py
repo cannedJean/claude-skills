@@ -57,11 +57,11 @@ class _FakePopen:
         pass
 
 
-def relay_run(job, relay_dir, stdout_text, allow_missing=True, name="drv"):
+def relay_run(job, relay_dir, stdout_text, name="drv"):
     """relay_step.run_driver's reader over `stdout_text` (the driver's real output)."""
     with mock.patch.object(relay_step.subprocess, "Popen", return_value=_FakePopen(stdout_text)):
         return relay_step.run_driver(["fake_driver"], job, os.path.join(relay_dir, name + ".stdout.txt"),
-                                     os.path.join(relay_dir, name + ".stderr.txt"), 60, allow_missing)
+                                     os.path.join(relay_dir, name + ".stderr.txt"), 60)
 
 
 def quote_in_plan(spec, lines):
@@ -190,11 +190,9 @@ class ProgressLineQuotingControlTests(unittest.TestCase):
             '"' + quoted + '"',
             relay_step.MARK_START, hook, relay_step.MARK_END,
         ]) + "\n"
-        run = relay_run(self.job, self.relay_dir, stdout, allow_missing=False, name="lines_1")
+        run = relay_run(self.job, self.relay_dir, stdout, name="lines_1")
         self.assertFalse(run.confirm_clicked)
         self.assertFalse(run.prompt_sent)
-        self.assertFalse(run.monitoring)
-        self.assertIsNone(run.guard_trip)
         # the same lines outside those places still count (the driver prints them at line start)
         run = relay_run(self.job, self.relay_dir, stdout + relay_step.LINE_PROMPT_SENT + "\n", name="lines_2")
         self.assertTrue(run.prompt_sent)
@@ -202,7 +200,7 @@ class ProgressLineQuotingControlTests(unittest.TestCase):
         # any line inside the hook block, also one without a JSON prefix
         run = relay_run(self.job, self.relay_dir, "\n".join([relay_step.MARK_START, quoted, relay_step.MARK_END, ""]),
                         name="lines_3")
-        self.assertFalse(run.confirm_clicked or run.prompt_sent or run.monitoring)
+        self.assertFalse(run.confirm_clicked or run.prompt_sent)
 
     def test_only_a_whole_report_marker_line_starts_the_report(self):
         text = "x " + relay_step.REPORT_START + "\n" + driver_stdout()

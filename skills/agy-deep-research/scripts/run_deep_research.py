@@ -33,7 +33,7 @@ Runs one step on the Gemini desktop app through Windows UI Automation on the too
           `[REPORT_PROVENANCE] {conversation_id, url, report_title}` as the last line before
           `=== DEEP RESEARCH REPORT START ===`, the report, `=== DEEP RESEARCH REPORT END ===`.
 
-Every step holds the host lock (HOST_BUSY when another step holds it) and touches host.json after success. A failure
+Every step holds the host lock (HOST_BUSY when another step holds it) and records its job in host.json before it acts. A failure
 prints one JSON line {"status": "error", "code", "message"?, "details"?} on stdout and the same record, with
 "exit_code", after `[DRIVER_ERROR] ` on stderr (the relay maps it); exit 2 = the job / caller decides, 3 = environment
 or UI drift (exit_code_for). Everything printed passes privacy.scrub.
@@ -77,7 +77,7 @@ PLAN_BLOCK_END = "-----------------------"
 LINE_PROMPT_SENT = "Prompt submitted."               # relay: prompt_sent (the request acted on the app)
 LINE_EDIT_CLICKED = "Clicking '계획 수정' (edit-button)..."  # relay: edit_button_clicked
 LINE_CONFIRM = relay_step.LINE_CONFIRM            # relay: confirm_clicked (printed right before the plan_start Invoke)
-LINE_MONITOR = relay_step.LINE_MONITOR            # relay: monitoring (only after LINE_CONFIRM, else its guard kills us)
+LINE_MONITOR = relay_step.LINE_MONITOR            # printed once the start showed progress
 META_PREFIX = relay_step.RESEARCH_META_PREFIX
 REPORT_START = relay_step.REPORT_START
 REPORT_END = relay_step.REPORT_END
@@ -133,7 +133,7 @@ PROTOCOL_TOKENS = tuple(t.strip() for t in (
     relay_step.REPORT_START, relay_step.REPORT_END, relay_step.PLAN_BLOCK_START, relay_step.PLAN_BLOCK_END,
     relay_step.MARK_START, relay_step.MARK_END, relay_step.PROVENANCE_PREFIX, relay_step.RESEARCH_META_PREFIX,
     relay_step.CONVERSATION_PREFIX, relay_step.DRIVER_ERROR_PREFIX, relay_step.LINE_CONFIRM, relay_step.LINE_EDIT,
-    relay_step.LINE_MONITOR, relay_step.LINE_APP, relay_step.LINE_NAVIGATE, relay_step.LINE_PROMPT_SENT))
+    relay_step.LINE_MONITOR, relay_step.LINE_PROMPT_SENT))
 DEFANG = "> "
 
 
@@ -388,7 +388,6 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S,
                         help="Research wait budget in seconds when the relay gives no deadline (default: 4200); "
                              "under the relay the wait fits its deadline.")
-    parser.add_argument("--show", action="store_true", help="Ignored: plan / edit / probe run on the hidden desktop only.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Validate the arguments and print the step that would run as JSON, without touching Gemini.")
     args = parser.parse_args(argv)
@@ -991,8 +990,6 @@ def main(argv=None, driver_factory=None):
     if handler is None:
         log(f"ERROR: the {args.step} step is not written for the UI Automation driver yet; nothing was run")
         return _error("UIA_DRIVER_NOT_IMPLEMENTED", f"step {args.step}", stdout_record=DRIVER_NOT_IMPLEMENTED)
-    if args.show:
-        log("Notice: --show is ignored; this step runs on the hidden desktop only")
     try:
         parts = (driver_factory or default_driver_factory)(args)
         # the timeouts first: a deadline too short for this step (DEADLINE_TOO_SHORT) never starts or adopts the app
@@ -1005,11 +1002,11 @@ def main(argv=None, driver_factory=None):
             tree = _WatchedTree(parts.open_tree(session), args.step)
             run = StepRun(args, tree, parts.locs if parts.locs is not None else load_bundled_locators(),
                           cfg, job, session, parts.host)
-            handler(run)
-            try:   # bookkeeping only: the step already acted and printed its result
+            try:   # bookkeeping only; before the step, so that a job's first one is never shown as an orphan instance
                 parts.host.touch(job.job_id())
             except Exception as exc:  # noqa: BLE001
-                log(f"Warning: host.json was not updated after the step ({type(exc).__name__})")
+                log(f"Warning: host.json was not updated ({type(exc).__name__})")
+            handler(run)
         return 0
     except Exception as exc:  # noqa: BLE001 - every failure becomes one scrubbed error record
         code, message, details = _describe(exc)

@@ -33,7 +33,6 @@ request.json fields
   deadline        plan/edit: seconds before the driver is killed (deep_research.py sets it)
   mode            approve/collect: "wait" (default: block until the report is in) or "detach" (start a worker
                   that keeps running after this process exits; result.json appears when the research is done)
-  show            ignored by the driver (it runs on the hidden desktop only); passed on as --show
   gemini_model    the job's model, informational (the driver reads env GEMINI_DR_MODE)
   gemini_thinking the job's thinking level, informational (the driver reads env GEMINI_DR_THINKING)
   env             {NAME: value} added to the driver's environment (a detached worker does not inherit the caller's)
@@ -41,7 +40,6 @@ request.json fields
                   collect: true runs the driver even when the read-only probe failed (deep_research.py sends false)
   start_clicked   collect: true when an earlier step of this job clicked the start: the COLLECT_WOULD_START gate is skipped
                   (the window may not have re-rendered; the driver's collect step never clicks)
-  (an old request's endpoint field `cdp_url` is ignored)
 
 `collect` never starts a research: the driver's `--step collect` never invokes anything but the stall recovery
 (app menu reload + return link), and before running it the relay probes the page (read-only: the driver's
@@ -49,7 +47,6 @@ request.json fields
 refuses with COLLECT_WOULD_START when the plan card still has an active start button and no research signal follows
 it (`research_started` false; a driver without the field counts as false). approve's PLAN_CHANGED gate compares `plan_cards` with the request's
 `expected_plan_count` (both count plan-control turns: turns holding any plan control, a startless one included). `probe` only runs that read-only probe and writes it to result.json.
-  allow_missing_confirm   approve: keep going when the plan card has no active start button (collect: always)
 
 Conversation identity: the Gemini app has one page that every driver shares. approve/collect refuse with
 CONVERSATION_MISMATCH when the page does not show resume_url's conversation (no step navigates), and a report counts as
@@ -59,7 +56,7 @@ REPORT_PROVENANCE_MISSING; a report file left over from an earlier run is never 
 
 result.json: status (plan_ready | plan_revised | completed | started | probed | error), code, message, hint, rc, event, url,
 conversation_id, conversation_url, report_title, plan, plan_count, plan_chars, prompt_sent, edit_button_clicked,
-confirm_clicked, app_status, navigated, retried, probe, details, stderr_tail, report_file, report_chars, sources_count,
+confirm_clicked, retried, probe, details, stderr_tail, report_file, report_chars, sources_count,
 elapsed_s, stdout_log, stderr_log, pid, exit_code, step, seq, relay_version, finished_at; driver_started false on an
 approve / collect gate refusal (the driver never ran, nothing was clicked); driver_record true when the code is the
 driver's own error record; cancel on a plan / edit (how the countdown was stopped);
@@ -181,13 +178,10 @@ PLAN_BLOCK_START = "--- [Research Plan] ---"
 PLAN_BLOCK_END = "-----------------------"
 LINE_CONFIRM = "Clicking '연구 시작'"
 LINE_EDIT = "Clicking '계획 수정'"
-LINE_MONITOR = "Deep Research is running in the background"
-LINE_APP = "Local Gemini app ready via CDP"
-LINE_NAVIGATE = "Navigating to conversation:"
+LINE_MONITOR = "Deep Research is running in the background"   # printed after the start showed progress (log only)
 LINE_PROMPT_SENT = "Prompt submitted."
 PROGRESS_RE = re.compile(r"\[(\d+)s\] Progress: (.*)$")
 PROGRESS_LINE_RE = re.compile(r"^\s*" + PROGRESS_RE.pattern)   # a progress line: the driver prints it at line start
-APP_STATUS_RE = re.compile(r"status=([a-z_]+)")
 PROVENANCE_PREFIX = "[REPORT_PROVENANCE] "      # printed by the driver right before the report block
 CONVERSATION_PREFIX = "[CONVERSATION] "          # printed by the driver as soon as the step's conversation is bound
 DRIVER_ERROR_PREFIX = "[DRIVER_ERROR] "          # the driver's error record on stderr: {"code", "message", "details", "exit_code"}
@@ -238,17 +232,12 @@ FAILURES = [
     ("Conversation mismatch", "CONVERSATION_MISMATCH", 2, "the shared Gemini page showed another conversation or another research's report; " + MISMATCH_HINT),
     ("UIA_DRIVER_NOT_IMPLEMENTED", "UIA_DRIVER_NOT_IMPLEMENTED", 3,
      "the Windows UI Automation driver is not installed yet: nothing was sent to Gemini; report it, do not retry"),
-    ("Could not find a gemini.google.com page", "GEMINI_PAGE_NOT_FOUND", 3,
-     "the Gemini window is not on gemini.google.com (not signed in?); the user signs in with `deep_research.py signin`"),
     ("Could not activate 'Deep Research' mode", "DEEP_RESEARCH_TOGGLE_NOT_FOUND", 3, "the Tools menu did not offer Deep Research; UI changed or the account lacks it"),
     ("safety/keyword filter blocked", "SAFETY_BLOCKED", 2, "Gemini refused the prompt; the caller must rephrase in a new job"),
     ("Research Plan confirmation button did not appear", "PLAN_TIMEOUT", 2,
      "no plan card within the driver's wait; possibly a refusal worded differently or a prose answer; the caller decides (a plan step: retry in a new job; an edit: the plan is unknown now)"),
     ("Deep Research did not finish within", "REPORT_TIMEOUT", 2, "the research keeps running in the app; a collect step later fetches the report"),
-    ("No active '연구 시작'", "NO_CONFIRM_BUTTON", 2, "the plan card has no active start button (countdown fired, already started, or wrong conversation)"),
-    ("Stdin closed while waiting", "DRIVER_STDIN_WAIT", 3, "the driver entered its stdin review loop; relay mode never asks for it"),
     ("Timeout 30000ms exceeded", "UI_SELECTOR_TIMEOUT", 3, "a page element did not appear: most often not signed in; the user signs in with `deep_research.py signin`"),
-    ("Timeout 20000ms exceeded", "UI_SELECTOR_TIMEOUT", 3, "the tools button did not appear; UI changed or not signed in"),
 ]
 
 
@@ -510,12 +499,8 @@ class Run:
         self.killed = None
         self.confirm_clicked = False
         self.edit_clicked = False
-        self.monitoring = False
-        self.navigated = False
         self.prompt_sent = False
-        self.app_status = None
         self.progress = None
-        self.guard_trip = None
         self.conversation = None   # {"conversation_id", "url"} from the driver's [CONVERSATION] line
         self.in_report = False
         self.started_at = None
@@ -546,7 +531,7 @@ def _record_progress(run, m, progress_path):
             pass
 
 
-def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, progress_path=None, extra_env=None,
+def run_driver(argv, cwd, out_path, err_path, deadline, progress_path=None, extra_env=None,
                conversation_path=None, conversation_meta=None):
     env = dict(os.environ)
     env.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "NO_COLOR": "1"})
@@ -603,17 +588,8 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
                     run.confirm_clicked = True
                 elif LINE_EDIT in line:
                     run.edit_clicked = True
-                elif LINE_NAVIGATE in line:
-                    run.navigated = True
                 elif LINE_PROMPT_SENT in line:
                     run.prompt_sent = True
-                elif LINE_APP in line:
-                    m = APP_STATUS_RE.search(line)
-                    run.app_status = m.group(1) if m else None
-                elif LINE_MONITOR in line:
-                    run.monitoring = True
-                    if not run.confirm_clicked and not allow_missing_confirm:
-                        run.guard_trip = "CONFIRM_MISSING"
                 else:
                     m = PROGRESS_RE.search(line)
                     if m:
@@ -624,10 +600,6 @@ def run_driver(argv, cwd, out_path, err_path, deadline, allow_missing_confirm, p
     t_out.start()
     t_err.start()
     while proc.poll() is None:
-        if run.guard_trip:
-            run.killed = "guard"
-            kill_tree(proc)
-            break
         if time.time() - t0 > deadline:
             run.killed = "deadline"
             kill_tree(proc)
@@ -663,9 +635,6 @@ def classify(run, step):
     if run.killed == "deadline":
         return Fail("DEADLINE", f"{step}: the driver exceeded the relay deadline and was killed", 3,
                     "the conversation may still produce a plan or report on its own; the caller decides (a plan step: new job; a research: collect)")
-    if run.killed == "guard" and run.guard_trip == "CONFIRM_MISSING":
-        return Fail("CONFIRM_MISSING", "no active '연구 시작' button: the driver was about to wait for a report this job never started", 2,
-                    "the countdown may have started the research, or the tab is on another conversation; the caller decides (collect or a new plan)")
     rec = parse_driver_error(text) if run.rc not in (0, None) else None
     if rec and (rec["code"] not in DRIVER_ERROR_CODES or rec.get("exit_code") not in (2, 3)
                 or rec.get("exit_code") != run.rc):
@@ -846,8 +815,7 @@ def count_sources(markdown):
 def base_result(req, run=None):
     r = {"relay_version": RELAY_VERSION, "step": req["step"], "seq": req.get("seq"), "finished_at": now_iso()}
     if run is not None:
-        r.update({"rc": run.rc, "elapsed_s": run.elapsed, "app_status": run.app_status, "navigated": run.navigated,
-                  "prompt_sent": run.prompt_sent, "edit_button_clicked": run.edit_clicked, "confirm_clicked": run.confirm_clicked})
+        r.update({"rc": run.rc, "elapsed_s": run.elapsed, "prompt_sent": run.prompt_sent, "edit_button_clicked": run.edit_clicked, "confirm_clicked": run.confirm_clicked})
     return r
 
 
@@ -894,13 +862,11 @@ def do_step(job, req, relay_dir, result_path):
             raise Fail("BAD_REQUEST", "plan needs prompt_file", 5)
         argv += ["--step", "plan", "--raw-prompt"] + text_arg(feats, "prompt_file", "--prompt-file", "--prompt", req["prompt_file"], "prompt")
         deadline = int(req.get("deadline") or PLAN_DEADLINE)
-        allow_missing = True
     elif step == "edit":
         if not req.get("feedback_file") or not req.get("resume_url"):
             raise Fail("BAD_REQUEST", "edit needs feedback_file and resume_url", 5)
         argv += ["--step", "edit", "--resume-url", req["resume_url"]] + text_arg(feats, "edit_prompt_file", "--edit-prompt-file", "--edit-prompt", req["feedback_file"], "feedback")
         deadline = int(req.get("deadline") or PLAN_DEADLINE)
-        allow_missing = True
         probe_info = probe_page(req, py, job=job)   # a read-only look first (no navigation); errors are only reported
     elif step == "auto":
         if not req.get("prompt_file") or not req.get("output"):
@@ -909,7 +875,6 @@ def do_step(job, req, relay_dir, result_path):
         argv += ["--step", "auto", "--raw-prompt", "--output", req["output"], "--timeout", str(timeout)]
         argv += text_arg(feats, "prompt_file", "--prompt-file", "--prompt", req["prompt_file"], "prompt")
         deadline = timeout + AUTO_PLAN_DEADLINE
-        allow_missing = True
     else:
         if not req.get("resume_url") or not req.get("output"):
             raise Fail("BAD_REQUEST", f"{step} needs resume_url and output", 5)
@@ -917,7 +882,6 @@ def do_step(job, req, relay_dir, result_path):
         # collect runs the driver's own collect step: it never clicks (only the stall recovery acts)
         argv += ["--step", step, "--resume-url", req["resume_url"], "--output", req["output"], "--timeout", str(timeout)]
         deadline = timeout + RESEARCH_DEADLINE_MARGIN
-        allow_missing = True if step == "collect" else bool(req.get("allow_missing_confirm"))
         if step == "approve":
             # the page must show the job's conversation, and the card the caller approved must be the one on screen
             probe_info = probe_page(req, py, job=job)
@@ -972,8 +936,6 @@ def do_step(job, req, relay_dir, result_path):
                             "hint": "this is a pending plan, not a running research; nothing was clicked"})
                 write_result(result_path, res)
                 return res, 2
-    if req.get("show"):
-        argv.append("--show")
     write_json_atomic(os.path.join(relay_dir, prefix + ".cmd.json"), {"argv": argv, "cwd": job, "started": now_iso(), "deadline_s": deadline})
     progress = os.path.join(relay_dir, "progress.jsonl") if step in ("approve", "collect", "auto") else None
     conv_kw = {"conversation_path": os.path.join(relay_dir, "conversation.json"), "conversation_meta": {"seq": seq, "step": step}}
@@ -984,7 +946,7 @@ def do_step(job, req, relay_dir, result_path):
     if not_cleared:
         write_result(result_path, not_cleared)
         return not_cleared, 3
-    run = run_driver(argv, job, out_log, err_log, deadline, allow_missing, progress_path=progress, extra_env=drv_env, **conv_kw)
+    run = run_driver(argv, job, out_log, err_log, deadline, progress_path=progress, extra_env=drv_env, **conv_kw)
     err = classify(run, step)
     retried = False
     if err and err.code in RETRY_ONCE and step in ("plan", "auto") and not run.prompt_sent:
@@ -997,7 +959,7 @@ def do_step(job, req, relay_dir, result_path):
         if not_cleared:
             write_result(result_path, not_cleared)
             return not_cleared, 3
-        run = run_driver(argv, job, out_log, err_log, deadline, allow_missing, progress_path=progress, extra_env=drv_env, **conv_kw)
+        run = run_driver(argv, job, out_log, err_log, deadline, progress_path=progress, extra_env=drv_env, **conv_kw)
         err = classify(run, step)
     res = base_result(req, run)
     res.update({"stdout_log": out_log, "stderr_log": err_log, "retried": retried})
@@ -1007,15 +969,7 @@ def do_step(job, req, relay_dir, result_path):
     if pinned:   # the conversation this run bound, on every result (errors too), so the caller can collect later
         res.update({"conversation_id": pinned["conversation_id"], "conversation_url": pinned["url"]})
     if probe_info is not None:
-        res["probe"] = {k: probe_info.get(k) for k in ("url", "active_confirm", "active_edit", "plan_cards",
-                                                       "research_started", "report_len", "navigated", "error")}
-    if step == "collect" and run.confirm_clicked:
-        # the probe saw no active button, yet the driver clicked one (a card rendered in between): say so loudly
-        res.update({"status": "error", "code": "COLLECT_STARTED_RESEARCH", "exit_code": 2,
-                    "message": "collect clicked '연구 시작': a research started that the caller had not approved in this step",
-                    "hint": "the research is now running in the app; the caller records it and may collect later"})
-        write_result(result_path, res)
-        return res, 2
+        res["probe"] = {k: probe_info.get(k) for k in ("url", "active_confirm", "plan_cards", "research_started", "error")}
     if err:
         res.update({"status": "error", "code": err.code, "message": err.message, "hint": err.hint, "exit_code": err.exit_code})
         res.update(err.extra)

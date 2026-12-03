@@ -29,7 +29,7 @@ Needs Windows, Python 3.9+ (not the Microsoft Store one), the Gemini desktop app
 
 1. `$DR preflight` (read-only). Exit 4: read `checks` / `codes`; `checks.agy_preflight` not ok means agy is missing or signed out. `UNSUPPORTED_PLATFORM`: stop. `APP_NOT_INSTALLED`: the user installs the Gemini desktop app. `sync_status` not `in_sync`: ask the user (it writes to `~/.gemini`), then `$DR setup`; job steps refuse an out-of-date copy (`SKILL_COPY_OUT_OF_SYNC`).
 2. `checks.uia.ok: false` (`UIA_UNAVAILABLE`): ask the user, then `$DR setup --with-venv`. It downloads the hash-pinned `comtypes==1.4.11` from PyPI into the skill's own venv (`%LOCALAPPDATA%\agy-deep-research\venv`); nothing is installed into the system Python.
-3. Tell the user, then `$DR signin`: a Gemini window of the dedicated profile opens **on their screen**; they sign in to their Google account there and answer any first-run dialog. Nothing is typed for them. It closes itself once sign-in is detected (`signed_in: true`), or after `--timeout` (900 s) with `NOT_SIGNED_IN`.
+3. Tell the user, then `$DR signin`: a Gemini window of the dedicated profile opens **on their screen**; they sign in to their Google account there and answer any first-run dialog. Nothing is typed for them. It closes itself once sign-in is detected (`signed_in: true`), or after `--timeout` (900 s) with `NOT_SIGNED_IN`: run it in the background or with a long timeout.
 4. Optional, no quota: `$DR doctor` checks the hidden instance (`signed_in`, locator `summary`, `foreground`).
 
 ```bash
@@ -71,7 +71,7 @@ $DR init --job vector-db --prompt-file prompt.md --goal-file goal.md --out ./rep
 $DR plan --job vector-db
 ```
 
-**5. Fix gaps with `edit`, at most twice.** Imperative changes only (Add, Remove, Reorder, Pin); a question is `FEEDBACK_INTERROGATIVE_DENIED`. Re-review each revised plan. After two edits that still leave goal items missing, show the user the plan and the gaps instead of looping.
+**5. Fix gaps with `edit`, at most twice.** Imperative changes only (Add, Remove, Reorder, Pin); a question is `FEEDBACK_INTERROGATIVE_DENIED`. It can take 16 minutes: run it in the background or with a long timeout. Re-review each revised plan; one that comes with a `note` cannot be approved yet. After two edits that still leave goal items missing, show the user the plan and the gaps instead of looping.
 
 ```bash
 $DR edit --job vector-db --feedback "Add a step measuring pgvector HNSW memory per 10M vectors. Remove the embedding-model comparison."
@@ -113,7 +113,7 @@ $DR auto --job quick-scan --prompt-file prompt.md --goal-file goal.md --out ./re
 | `HOST_BUSY` (3) | Another step, `doctor` or `signin` holds the instance | Wait for it; `app status` |
 | `PLAN_TIMEOUT` / `SAFETY_BLOCKED` (2) | No plan card: prose answer, or filtered | Reshape the prompt as a research task; a filter hit goes to the user |
 | `PLAN_CARD_STALE` (2) | The card on screen is not the reviewed, startable one; nothing was clicked; the plan awaits approval again | Read the plan again with `edit`, or a new job. Never approve blind |
-| `PLAN_CHANGED` / `CONFIRM_MISSING` (2) | Card count or start button differs from the reviewed plan; nothing was clicked; the plan awaits approval again only when the relay refused before the driver ran (`driver_started: false`); the driver's own `CONFIRM_MISSING` guard leaves the job in `error` | `status`: if a research runs there, `collect` later; else read the plan again with `edit`, or a new job |
+| `PLAN_CHANGED` / `CONFIRM_MISSING` (2) | Card count or start button differs from the reviewed plan; nothing was clicked; the plan awaits approval again | `status`: if a research runs there, `collect` later; else read the plan again with `edit`, or a new job |
 | `RESEARCH_TIMEOUT` / `RESEARCH_STALLED` / `RECOVERY_UNAVAILABLE` / `RESEARCH_NOT_STARTED` / `REPORT_EMPTY` / `ALREADY_STARTED` (2) | The research may still be running or finished | Tell the user; `collect` later (never approve again) |
 | `UNEXPECTED_SURFACE` (3) | A dialog or settings page opened inside the hidden instance; no command closes it | Tell the user; after a research `collect` later; `app close` ends the job too. [references/troubleshooting.md](references/troubleshooting.md) |
 | `FOREGROUND_INVARIANT_VIOLATED` (2) | The tool's Gemini took focus or showed a window | Job spent: tell the user; new job only after the cause is known |

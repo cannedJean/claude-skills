@@ -394,7 +394,7 @@ class ErrorMappingTests(DriverHarness):
         fail = self.run_classified(rc, err)
         self.assertEqual((fail.code, fail.exit_code), ("SAFETY_BLOCKED", 2))
         self.assertFalse(os.path.exists(os.path.join(self.job_dir, "relay", "driver_state.json")))
-        self.assertNotIn("last_job", {k: v for k, v in self.host_record().items() if v})
+        self.assertEqual(self.host_record().get("last_job"), JOB_ID)   # recorded before the step: never shown as an orphan
 
     def test_exit_codes_follow_the_relay_table(self):
         for code, needle_code in (("CONVERSATION_MISMATCH", "CONVERSATION_MISMATCH"), ("SAFETY_BLOCKED", "SAFETY_BLOCKED"),

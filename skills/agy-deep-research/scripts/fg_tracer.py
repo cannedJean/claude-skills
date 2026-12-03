@@ -3,7 +3,8 @@ r"""fg_tracer.py - R6 invariant tracer: the driver never changes the default des
 
 `FgTracer(os_api, period_s=0.02, our_pids=...)` samples the foreground window of the desktop it runs on (the
 default, input desktop) every `period_s`, and every `window_every` samples the visible top-level windows there.
-It records, per change, only the foreground process image basename and whether it is a Gemini app process and
+It records, per change, only the foreground process image basename (`<other>` for any program that is neither Gemini
+nor ours) and whether it is a Gemini app process and
 whether it belongs to OUR instance. "Ours" = a pid of our verified instance tree: `our_pids()` is a callable that
 returns the pids (in detached mode `host_pids_source`: `gemini_host.Host.instances()`, any Gemini process tree
 matching our dedicated `--user-data-dir`, and the verified tree of the session in `host.json` / the job's
@@ -65,6 +66,7 @@ except Exception:  # noqa: BLE001 - records hold only basenames / booleans / num
 
 APP_IMAGE = "gemini.exe"
 NONE_IMAGE = "<none>"        # no foreground window
+OTHER_IMAGE = "<other>"      # any program that is neither Gemini nor ours: its name is never written
 UNKNOWN_IMAGE = "<unknown>"  # a process whose image cannot be read (never its pid or title)
 JSONL_NAME = "foreground.jsonl"
 DEFAULT_MAX_S = 3600.0
@@ -209,6 +211,8 @@ class FgTracer:
         name = NONE_IMAGE if not key[0] else (_basename(self.os.image(key[1])) if key[1] else "") or UNKNOWN_IMAGE
         if name.lower() == APP_IMAGE:
             self._refresh_for_unseen([key[1]])
+        elif name not in (NONE_IMAGE, UNKNOWN_IMAGE) and not self._is_ours(key[1]):
+            name = OTHER_IMAGE
         if len(self.changes) < MAX_EVENTS:
             self.changes.append((t, key[1], name))
         self._emit({"event": "foreground", "t": t, "image": name, "gemini": name.lower() == APP_IMAGE,

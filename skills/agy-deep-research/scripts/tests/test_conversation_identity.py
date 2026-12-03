@@ -158,7 +158,6 @@ def make_run(stdout, rc=0, stderr="", confirm_clicked=False):
     run = rs.Run()
     run.rc, run.out, run.err = rc, [stdout], [stderr]
     run.confirm_clicked = confirm_clicked
-    run.monitoring = True
     return run
 
 
@@ -324,7 +323,7 @@ class TestRelayIdentity(unittest.TestCase):
                     f"print({rdr.format_conversation_line(B_ID, B_URL)!r}, flush=True)\n")
         conv = os.path.join(self.relay_dir, "conversation.json")
         run = rs.run_driver([sys.executable, script], self.job, os.path.join(self.relay_dir, "o.txt"),
-                            os.path.join(self.relay_dir, "e.txt"), 60, True, conversation_path=conv,
+                            os.path.join(self.relay_dir, "e.txt"), 60, conversation_path=conv,
                             conversation_meta={"seq": 3, "step": "auto"})
         self.assertEqual(run.conversation["conversation_id"], A_ID, "a line inside the report never counts")
         with open(conv, encoding="utf-8") as f:

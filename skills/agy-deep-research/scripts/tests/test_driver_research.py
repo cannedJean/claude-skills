@@ -855,7 +855,7 @@ class RelayResearchTests(unittest.TestCase):
             f.write("import sys\nsys.stdout.reconfigure(encoding='utf-8')\n"
                     "sys.stdout.write(open(%r, encoding='utf-8').read())\n" % text)
         run = relay_step.run_driver([sys.executable, script], self.job, os.path.join(self.relay_dir, "o.txt"),
-                                    os.path.join(self.relay_dir, "e.txt"), 60, True)   # collect's allow_missing
+                                    os.path.join(self.relay_dir, "e.txt"), 60)
         self.assertEqual(run.rc, 0)
         self.assertFalse(run.confirm_clicked)
         self.assertFalse(run.prompt_sent)
@@ -863,7 +863,6 @@ class RelayResearchTests(unittest.TestCase):
         self.assertIsNone(run.progress)
         res, code, _ = self.do(self.req("collect"), run)
         self.assertEqual((res["status"], code), ("completed", 0), res)
-        self.assertNotEqual(res.get("code"), "COLLECT_STARTED_RESEARCH")
 
     def test_provenance_mismatch_names_both_conversations(self):
         res, code, _ = self.do(self.req("collect"), make_run(driver_stdout(provenance_id=B_ID, title=TITLE_B)))

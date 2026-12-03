@@ -28,7 +28,7 @@ Every job subcommand takes `--job` (aliases `--job-dir`, `-j`).
 | `approve` | `--job ID` `--reason TEXT` `[--out PATH]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | Approval gate, then a detached worker clicks `연구 시작` once and waits for the report. `--no-wait` returns `status: "started"` once the worker runs; without it, it streams progress and finalizes the report. |
 | `auto` | `init` options + `[--reason TEXT]` `[--no-wait]` `[--timeout SEC]` `[--poll-interval SEC]` | `init`, then one detached worker: plan (countdown cancelled, plan saved), approve of that plan, research, report gates. No review. |
 | `status` | `--job ID` | Job state, worker pid and liveness, latest progress, last relay result `relay_result_status` / `relay_result_code`. `ready_to_collect`: the worker finished with a report. |
-| `collect` | `--job ID` `[--out PATH]` `[--url URL]` `[--no-wait]` `[--detach]` `[--timeout SEC]` `[--poll-interval SEC]` | Finalizes a finished worker's result, streams a running worker, or runs a `collect` relay step on the job's own conversation and applies the report gates. Never starts a research (`COLLECT_WOULD_START`). `--url` binds a job that never recorded its conversation. |
+| `collect` | `--job ID` `[--out PATH]` `[--url URL]` `[--no-wait]` `[--detach]` `[--timeout SEC]` `[--poll-interval SEC]` | Finalizes a finished worker's result, streams a running worker, or runs a `collect` relay step on the job's own conversation and applies the report gates. Never starts a research (`COLLECT_WOULD_START` on a plan whose start was never clicked). `--url` binds a job that never recorded its conversation. |
 
 `compose-prompt`, `init`, `plan`, `edit`, `approve`, `auto`, `collect` also accept `--agy-model`, `--agy-effort`, `--gemini-model`. `plan`, `edit`, `approve`, `auto`, `collect` accept `--dr-skill-dir` (override the agy skill dir). No subcommand has a `--show` or `--browser` option.
 
@@ -45,7 +45,7 @@ Inside a plan step the plan-card wait gets what the deadline leaves after the ot
 
 ## Output fields
 
-- `plan` / `edit`: `status` (`plan_ready` / `plan_revised`), `job_id`, `seq`, `plan_iterations`, `url` (the conversation), `plan_count` (plan-control turns in the conversation), `plan_file`, `plan`, `foreground_invariant`, `foreground_invariant_violated`.
+- `plan` / `edit`: `status` (`plan_ready` / `plan_revised`), `job_id`, `seq`, `plan_iterations`, `url` (the conversation), `plan_count` (plan-control turns in the conversation), `plan_file`, `plan`, `cancel` (how the card's countdown was stopped; `edit_fallback` comes with a `note`: `approve` refuses that plan until an `edit` revised it), `foreground_invariant`, `foreground_invariant_violated`.
 - `approve --no-wait` / `auto --no-wait`: `status: "started"`, `pid`, `out_path`, `fg_run_id`.
 - A completed `approve` / `auto` / `collect`: `status: "completed"`, `report_file`, `meta_file`, `url`, `conversation_id`, `report_title`, `report_chars`, `sources_count`, `report_warnings`, `plan_iterations`, `elapsed_s`, `progress_highlights`, the models, and the research meta:
   - `host_mode`: `D2` or `D1` (app-mode.md);

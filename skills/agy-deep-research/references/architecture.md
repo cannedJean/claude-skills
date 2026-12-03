@@ -37,13 +37,13 @@ Claude Code (orchestrator, plan and report reviewer)
 |---|---|
 | `[CONVERSATION] {"conversation_id", "url"}` | the step's conversation is bound; the relay saves it at once to `relay/conversation.json` and copies it into every result, errors included |
 | `Prompt submitted.` / `Clicking '계획 수정' (edit-button)...` / `Clicking '연구 시작'` | right before the act (fail closed); the relay sets `prompt_sent`, `edit_button_clicked`, `confirm_clicked` |
-| `=== [PLAN_REVIEW_HOOK_START] ===` … `END` | plan / edit: `{"event", "status", "url", "plan", "plan_count"}` |
+| `=== [PLAN_REVIEW_HOOK_START] ===` … `END` | plan / edit: `{"event", "status", "url", "plan", "plan_count", "cancel"}` |
 | `[Ns] Progress: <text>` | research wait; appended (scrubbed) to `relay/progress.jsonl` |
 | `[RESEARCH_META] {...}` | approve / collect / auto, success and failure: `host_mode`, `switches`, `longest_no_change_s`, `recoveries`, `research_completion_verified`, `report_warnings` |
 | `[REPORT_PROVENANCE] {"conversation_id", "url", "report_title"}` | the last line before `=== DEEP RESEARCH REPORT START ===` |
 | `[DRIVER_ERROR] {"code", "message", "details", "exit_code"}` (stderr) | every failure; its code and exit code win over anything else the relay could infer |
 
-Gemini text that would look like one of these lines is printed with a `> ` prefix, so it can never stand in for a protocol line. The relay acts on a request at most once: a re-run after `prompt_sent`, `edit_button_clicked` or `confirm_clicked` is `STEP_ALREADY_ACTED`.
+Gemini text that would look like one of these lines is printed with a `> ` prefix, so it can never stand in for a protocol line. The relay acts on a request at most once: a re-run after `prompt_sent`, `edit_button_clicked` or `confirm_clicked` returns the stored result when that was a success, else `STEP_ALREADY_ACTED`.
 
 ## Plan, edit, approve, research
 
@@ -52,7 +52,7 @@ Gemini text that would look like one of these lines is printed with a `> ` prefi
 - **approve**: only with this job's driver state for that url (else `PLAN_CARD_STALE`, reason `no_reviewed_state`). Refuses before any click when a research already started (`ALREADY_STARTED`), when any turn follows the newest plan card, when that card has no enabled start, a running countdown, or another card count than reviewed (`PLAN_CARD_STALE`). Then exactly one Invoke of `연구 시작` and a progress signal within 60 seconds (else `RESEARCH_NOT_STARTED`).
 - **research wait** (approve / collect / auto): reads the tree only (except that one sidebar toggle), every 5 seconds, re-binding the job's url each time. Progress = node count, status texts, thought titles, text length. Completion = no stop button, the done phrase, and a report control inside the report panel, held for 20 seconds. No refresh while progress changes; after `stall_s` (3600 s) without change, one recovery (app menu 보기 → 새로고침, back through the sidebar link whose url equals the job url exactly), and only when that link is visible right now. Back in the conversation, a plan countdown on the newest card (enabled start, no user turn after it) is cancelled whatever report panel, progress text or stop button shows; no other `취소` is pressed, and a countdown that stays makes the recovery fail. A closed sidebar hides the link, so at that decision the wait (like the card wait above) opens the sidebar once and looks again; if the link is still missing it closes the sidebar and reloads nothing. The wait also ends at its hard cap, which `--timeout` sets.
 - **extraction**: re-binds the url, re-checks completion, converts the report panel to GitHub-Flavored Markdown (`report_md.py`; the cited links at the end are numbered under `## 참고 출처 (Sources)`) and flags structural problems as `report_warnings` (`empty_report`, `no_heading`, `no_links`, `empty_table_cell`); nothing is refused for them.
-- **collect** runs the driver's `--step collect`: it never invokes anything but that one recovery. Before it, the relay's probe refuses with `COLLECT_WOULD_START` when the plan card still has an enabled start and no research signal follows it.
+- **collect** runs the driver's `--step collect`: it never invokes anything but that one recovery. Before it, the relay's probe refuses with `COLLECT_WOULD_START` when the plan card still has an enabled start and no research signal follows it, unless an earlier step of the job clicked the start (`start_clicked`: the hidden window may not have re-rendered).
 
 ## Privacy
 
@@ -81,7 +81,7 @@ Root: `%LOCALAPPDATA%\agy-deep-research\jobs\<job_id>` (Windows), `$XDG_CACHE_HO
 <job_dir>/
   job.json               state: status, seq, url, plan_count, latest_plan, models, goal_sha256, fg_tracer record,
                          foreground_invariant(_violated), research_meta, rejections, plan_status_before_approve,
-                         previous_result (a late collect's earlier error result), host "uia"
+                         previous_result (a late collect's earlier error result), start_clicked, host "uia"
   prompt.md, goal.md     the research prompt and the fixed acceptance criteria
   plan_v1.md, plan_v2.md, feedback_2.md, approval.md
   report.md              the accepted report (also copied to --out)

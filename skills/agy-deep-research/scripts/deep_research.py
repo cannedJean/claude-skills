@@ -350,7 +350,7 @@ def set_aside_rejected(job_dir: Path, res: dict) -> list[str]:
 
 APPROVE_NOTHING_CLICKED_CODES = ("CONVERSATION_MISMATCH", "PLAN_CARD_STALE")
 # the relay's approve gates that refuse before the driver runs; they count only with that positive evidence
-# (result driver_started false): the driver's own CONFIRM_MISSING guard fires after the driver reached its wait
+# (result driver_started false)
 APPROVE_RELAY_GATE_CODES = ("PLAN_CHANGED", "CONFIRM_MISSING")
 
 
@@ -664,11 +664,26 @@ SKILL_NAME_HINT = ("run `setup --target-dir <folder without them>` and pass that
                    "AGY_DR_SKILL_DIR) on every step; nothing was started")
 
 
+def _tool_folders() -> list:
+    """[(folder, the part of it where jobs may lie)]: the Gemini app's folder and this tool's data folder."""
+    out = []
+    with contextlib.suppress(gemini_host.HostError):
+        out.append((Path(_rdr().default_stub()).parent.resolve(), None))
+    with contextlib.suppress(ValueError):   # LOCALAPPDATA unset
+        out.append((tool_dir().resolve(), tool_dir().resolve() / "jobs"))
+    return out
+
+
 def check_job_dir(job_dir: Path) -> Path:
     """Refuse job directories inside any git repository, at home/root, or with a name agy's hook refuses."""
     resolved = Path(job_dir).expanduser().resolve()
     if resolved == Path.home().resolve() or resolved.parent == resolved:
         die(f"refusing to use {resolved} as job directory (too broad)", 5, code="INVALID_JOB_DIR")
+    for own, keep in _tool_folders():   # agy may write in a job directory: never inside these, nor one that holds them
+        if resolved == own or resolved in own.parents or (
+                own in resolved.parents and not (keep and (resolved == keep or keep in resolved.parents))):
+            die(f"refusing to use {resolved} as job directory (the Gemini app's or this tool's own folder)", 5,
+                code="INVALID_JOB_DIR")
     for d in [resolved, *resolved.parents]:
         if (d / ".git").exists():
             die(
@@ -2153,7 +2168,7 @@ def cmd_app(a) -> int:
 # plan / edit / approve / collect / auto step starts fg_tracer.py here and merges <job>/relay/foreground.jsonl
 # into the step result. Outside the test sandbox on Windows an unmeasured step fails closed with
 # FOREGROUND_UNMEASURED (exit 2): a tracer that cannot start (or writes no `start` record in time) stops the step
-# before the relay runs. There is no visible-mode excuse for job steps (`--show` is for signin / doctor only).
+# before the relay runs. There is no visible-mode excuse for job steps.
 # Per-run stop files live in the tool fg dir (%LOCALAPPDATA%\agy-deep-research\fg), out of agy's reach.
 FG_TRACER = "fg_tracer.py"
 FG_JSONL = "foreground.jsonl"
@@ -4167,6 +4182,12 @@ def main(argv=None, *, platform: str | None = None, parts_factory=None, runner=N
     a._argv, a._platform, a._parts_factory, a._runner = argv, platform, parts_factory, runner
     a._sandbox, a._fg_popen, a._store_python = sandbox, fg_popen, store_python
     _refuse_store_python(a)
+    for option in ("out", "prompt_out", "goal_out"):
+        if getattr(a, option, None):
+            try:
+                _outside_app_dir(Path(getattr(a, option)).expanduser())
+            except gemini_host.HostRefused as exc:
+                return _fail(a.cmd, exc)
     if a.cmd in JOB_STEPS:
         _refuse_skill_dir(a)
     if a.cmd == "preflight":
