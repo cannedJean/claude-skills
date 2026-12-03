@@ -898,7 +898,7 @@ class ResearchDeadlineTests(unittest.TestCase):
         import deep_research as dr   # read-only: the orchestrator's timeouts
         for timeout in sorted({relay_step.REPORT_TIMEOUT, dr.DEFAULT_TIMEOUT, 1200, 3600, 7200}):
             for step, deadline in (("approve", timeout + 180), ("collect", timeout + 180),
-                                   ("auto", timeout + relay_step.PLAN_DEADLINE)):
+                                   ("auto", timeout + relay_step.AUTO_PLAN_DEADLINE)):
                 with self.subTest(step=step, timeout=timeout), mock.patch.dict(os.environ, {}):
                     os.environ.pop("GEMINI_DR_PLAN_MAX_WAIT", None)
                     c = rdr.default_step_config(step, deadline)

@@ -1,8 +1,9 @@
 import sandbox  # noqa: F401  (must stay the first import: blocks real-app access)
 # test_research_timeout_default.py - the default research --timeout (approve / collect / auto) covers at least twice
 # the measured ~19-minute research and lets the single stall recovery (stall_s 3600 s) happen, while the relay's
-# deadline (timeout + 180, auto timeout + PLAN_DEADLINE) plus room for agy's own turns stays inside agy_task.py's
-# shortest deep-research print timeout (90 min at low effort; medium x1.5, high x2).
+# deadline of a `collect` that waits inside agy (timeout + 180) plus room for agy's own turns stays inside agy_task.py's
+# shortest deep-research print timeout (90 min at low effort; medium x1.5, high x2). approve and auto run in a detached
+# worker, which that timeout does not bound.
 import argparse
 import os
 import sys
@@ -43,7 +44,15 @@ class DefaultResearchTimeoutTests(unittest.TestCase):
             t = dr.resolve_effective_timeout(None, model)
             with self.subTest(model=model):
                 self.assertLessEqual(t + relay_step.RESEARCH_DEADLINE_MARGIN + AGY_HEADROOM_S, cap)
-                self.assertLessEqual(t + relay_step.PLAN_DEADLINE + AGY_HEADROOM_S, cap)
+
+    def test_autos_plan_part_leaves_room_for_the_reload_recovery(self):
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop(relay_step.STEP_DEADLINE_ENV, None)
+            os.environ.pop("GEMINI_DR_PLAN_MAX_WAIT", None)
+            c = rdr.default_step_config("auto", timeout_s=dr.DEFAULT_TIMEOUT)
+        self.assertGreater(c.card_timeout_s, c.render_stall_s + steps.recovery_budget_s(c))
+        self.assertLessEqual(rdr.step_budget_s(c, "plan"), relay_step.AUTO_PLAN_DEADLINE)
+        self.assertEqual(relay_step.AUTO_PLAN_DEADLINE, dr.DEFAULT_PLAN_DEADLINE)
 
     def test_relay_and_driver_defaults_follow(self):
         self.assertEqual(relay_step.REPORT_TIMEOUT, dr.DEFAULT_TIMEOUT)

@@ -1353,7 +1353,7 @@ class OrchestratorTracerTests(unittest.TestCase):
                                         platform="win32", sandbox=False, fg_popen=popen)
         self.assertEqual(rc, 0, res)
         argv = calls[-1][0]
-        self.assertEqual(argv[argv.index("--max-s") + 1], str(2 * (1000 + 420) + 600))
+        self.assertEqual(argv[argv.index("--max-s") + 1], str(2 * (1000 + 960) + 600))
         # approve keeps timeout + 600
         self._plan_ready(seq=1)
         popen, calls = self.make_fg_popen(write_start=True)

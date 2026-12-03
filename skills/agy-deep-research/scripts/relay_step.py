@@ -217,6 +217,7 @@ PLAN_MISMATCH_HINT = ("the hidden Gemini app showed another conversation during 
                       "plan: the job has no reviewed plan yet, a repeated plan opens a new chat of its own. edit: the "
                       "reviewed plan is unchanged unless prompt_sent is true; edit " + NOT_SHOWN)
 PLAN_DEADLINE = 420
+AUTO_PLAN_DEADLINE = 960         # auto: the driver is killed at timeout + this (its plan part, with room for a reload recovery)
 RESEARCH_DEADLINE_MARGIN = 180   # approve / collect: the driver is killed at timeout + this (setup, start, extraction)
 REPORT_TIMEOUT = 4200   # deep_research.DEFAULT_TIMEOUT
 PROMPT_ARGV_CAP = 28000
@@ -901,7 +902,7 @@ def do_step(job, req, relay_dir, result_path):
         timeout = int(req.get("timeout") or REPORT_TIMEOUT)
         argv += ["--step", "auto", "--raw-prompt", "--output", req["output"], "--timeout", str(timeout)]
         argv += text_arg(feats, "prompt_file", "--prompt-file", "--prompt", req["prompt_file"], "prompt")
-        deadline = timeout + PLAN_DEADLINE
+        deadline = timeout + AUTO_PLAN_DEADLINE
         allow_missing = True
     else:
         if not req.get("resume_url") or not req.get("output"):

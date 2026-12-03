@@ -80,11 +80,12 @@ RELAY_NO_RETRY = "2. On any error code, report it without retrying."
 REPORT_MIN_CHARS = 400
 MIN_REASON_CHARS = 20
 # research wait budget (approve / collect / auto --timeout): >= 2x the measured ~19-minute research and above stall_s
-# (3600 s) so the one stall recovery can happen, while the relay deadline (timeout + 180; auto timeout + 420) plus agy's
-# own turns stays inside agy_task.py's shortest deep-research print timeout (90 min at low effort).
+# (3600 s) so the one stall recovery can happen, while the relay deadline of a `collect` that waits inside agy
+# (timeout + 180) plus agy's own turns stays inside agy_task.py's shortest deep-research print timeout (90 min at low
+# effort). approve and auto run in a detached worker, which that print timeout does not bound.
 DEFAULT_TIMEOUT = 4200
 DEFAULT_PLAN_DEADLINE = 960  # > driver plan-wait cap (GEMINI_DR_PLAN_MAX_WAIT, default 900s)
-ARGON_TIMEOUT = 4200   # the same cap: agy's print timeout bounds both (Argon's longer setting is its plan deadline)
+ARGON_TIMEOUT = 4200   # the same cap (Argon's longer setting is its plan deadline)
 ARGON_PLAN_DEADLINE = 1200
 SENSITIVE_KEYWORDS = ("민주주의", "선거", "정치", "대통령", "정당", "투표")
 REQUIRED_PROMPT_XML_TAGS = (
@@ -3913,8 +3914,8 @@ def run_cmd_auto(a) -> int:
     write_json_atomic(relay_dir / "request.json", req)
 
     run_id = f"auto_{seq}-{os.getpid()}-{int(time.time() * 1000)}"
-    # auto runs the plan wait and the research in one detached worker: max_s = 2 * (timeout + 420) + 600
-    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * (timeout_sec + 420) + 600, seq=seq,
+    # auto runs the plan wait and the research in one detached worker, which may run the driver twice
+    fg_handle = _start_step_fg_tracer(a, job_dir, job, relay_dir, run_id, 2 * (timeout_sec + relay_step.AUTO_PLAN_DEADLINE) + 600, seq=seq,
                                       detached_worker=True, status="error")
     job["fg_tracer"] = _fg_job_record(fg_handle, seq)
     save_job(job_dir, job)

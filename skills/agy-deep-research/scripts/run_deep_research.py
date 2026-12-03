@@ -84,6 +84,7 @@ STATE_FILE = os.path.join("relay", "driver_state.json")
 DRIVER_ERROR_PREFIX = relay_step.DRIVER_ERROR_PREFIX   # stderr: the record relay_step.classify reads
 DEADLINE_ENV = relay_step.STEP_DEADLINE_ENV       # the relay's deadline for this run (seconds)
 RELAY_PLAN_DEADLINE = relay_step.PLAN_DEADLINE    # single source: the relay's default plan/edit deadline
+RELAY_AUTO_PLAN_DEADLINE = relay_step.AUTO_PLAN_DEADLINE   # relay: auto deadline = timeout + this
 RELAY_RESEARCH_MARGIN = relay_step.RESEARCH_DEADLINE_MARGIN   # relay: approve/collect deadline = timeout + this
 DEFAULT_TIMEOUT_S = relay_step.REPORT_TIMEOUT   # --timeout default (4200)
 SETUP_MARGIN_S = 60    # host ensure, menus and typing before the timed waits of a plan/edit step
@@ -573,7 +574,7 @@ def default_step_config(step: str = "plan", deadline_s: Optional[int] = None,
     GEMINI_DR_PLAN_MAX_WAIT; DEADLINE_TOO_SHORT when less than MIN_CARD_WAIT_S would remain.
     approve / collect / auto: the research wait (max_wait_s) gets what is left of the deadline (default when the
     relay gives none: `timeout_s` + the relay's margin for that step) after research_budget_s; auto's plan part
-    gets the card wait of a plan step under the relay's plan deadline. stall_s and complete_hold_s stay the
+    gets the card wait of a plan step under RELAY_AUTO_PLAN_DEADLINE. stall_s and complete_hold_s stay the
     StepConfig defaults. DEADLINE_TOO_SHORT when less than MIN_RESEARCH_WAIT_S would remain."""
     cfg = steps.StepConfig(cancel_verify_s=5, ui_timeout_s=15, bind_timeout_s=60, turn_timeout_s=60,
                            stop_timeout_s=60)
@@ -593,11 +594,11 @@ def default_step_config(step: str = "plan", deadline_s: Optional[int] = None,
 def _research_config(cfg: steps.StepConfig, step: str, deadline_s: Optional[int],
                      timeout_s: Optional[int]) -> steps.StepConfig:
     timeout = DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s
-    default = timeout + (RELAY_PLAN_DEADLINE if step == "auto" else RELAY_RESEARCH_MARGIN)
+    default = timeout + (RELAY_AUTO_PLAN_DEADLINE if step == "auto" else RELAY_RESEARCH_MARGIN)
     deadline = step_deadline_s(default) if deadline_s is None else deadline_s
     if step == "auto":
         cfg.card_timeout_s = 0
-        cfg.card_timeout_s = min(max(RELAY_PLAN_DEADLINE - step_budget_s(cfg, "plan"), MIN_CARD_WAIT_S),
+        cfg.card_timeout_s = min(max(RELAY_AUTO_PLAN_DEADLINE - step_budget_s(cfg, "plan"), MIN_CARD_WAIT_S),
                                  plan_max_wait_default())
     cfg.max_wait_s = 0
     left = deadline - research_budget_s(cfg, step)
