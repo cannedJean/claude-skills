@@ -463,7 +463,8 @@ def decide(payload: dict, root: str, inlined=frozenset(), mode: str = "default",
         if inside(path, root):
             rel = os.path.relpath(path, root)
             if name not in READ_TOOLS and is_protected_file(rel, mode):
-                return "deny", f"{rel.replace('\\', '/')} is read-only in this session", hits, "protected"
+                rel = rel.replace("\\", "/")
+                return "deny", f"{rel} is read-only in this session", hits, "protected"
 
     # last, after every argument passed the checks above: a token-saving refusal must never hide an attempt to get
     # out made in the same call (that one has to be logged and counted under its own rule)
