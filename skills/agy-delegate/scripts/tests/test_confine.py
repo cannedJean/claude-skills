@@ -1438,8 +1438,8 @@ class DeepResearchRelayDirConfinement(unittest.TestCase):
                 self.assertEqual(dec, "ask")
 
     def test_relay_path_problem_is_the_hooks_own_rule(self):
-        ok = ("C:/Users/kim/jobs/a", "C:/Users/kim min/j", "C:/Users/김민수/j", "C:/Users/élodie/j")
-        bad = ["C:/Users/Élodie/j", "C:/Users/Ольга/j", "C:/Users/a　b/j"]
+        ok = ("D:/jobs/kim/jobs/a", "D:/jobs/kim min/j", "D:/jobs/김민수/j", "D:/jobs/élodie/j")
+        bad = ["D:/jobs/Élodie/j", "D:/jobs/Ольга/j", "D:/jobs/a　b/j"]
         bad += ["C:/a%sb/j" % c for c in "'&()!%^$;"]
         for path in (*ok, *bad):
             with self.subTest(path=path):
