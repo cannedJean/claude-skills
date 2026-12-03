@@ -168,7 +168,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-RELAY_VERSION = 2
+RELAY_VERSION = 3   # deep_research.RELAY_VERSION
 DRIVER = "run_deep_research.py"
 MARK_START = "=== [PLAN_REVIEW_HOOK_START] ==="
 MARK_END = "=== [PLAN_REVIEW_HOOK_END] ==="

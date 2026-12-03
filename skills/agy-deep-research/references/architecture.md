@@ -29,7 +29,7 @@ Claude Code (orchestrator, plan and report reviewer)
         locators.py + locators.json (+ locators.local.json), privacy.py (allow-list + scrub), report_md.py (tree -> GFM)
 ```
 
-`deep_research.py setup` copies the bundled driver files (`relay_step.py`, `run_deep_research.py`, `gemini_host.py`, `uitree.py`, `privacy.py`, `locators.py`, `locators.json`, `steps.py`, `uia_backend.py`, `report_md.py`, `fg_tracer.py`) and `references/SKILL.md` (the agy-side skill body) to `~/.gemini/config/skills/local-gemini-deep-research`, and deletes files an earlier release installed there (`obsolete_files`). `preflight` compares SHA-256 hashes and reports `sync_status` (`in_sync`, `out_of_sync`, `missing_target`). The relay runs the driver from that copy when it exists, else from this skill.
+`deep_research.py setup` copies the bundled driver files (`relay_step.py`, `run_deep_research.py`, `gemini_host.py`, `uitree.py`, `privacy.py`, `locators.py`, `locators.json`, `steps.py`, `uia_backend.py`, `report_md.py`, `fg_tracer.py`) and `references/SKILL.md` (the agy-side skill body) to `~/.gemini/config/skills/local-gemini-deep-research`, and deletes files an earlier release installed there (`obsolete_files`). `preflight` compares SHA-256 hashes and reports `sync_status` (`in_sync`, `out_of_sync`, `missing_target`). The relay runs the driver from that copy when it exists, else from this skill; a copy that is not `in_sync` is never run (`SKILL_COPY_OUT_OF_SYNC`).
 
 ## The driver's stdout protocol (what the relay parses)
 

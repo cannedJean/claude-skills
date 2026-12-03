@@ -73,7 +73,8 @@ OBSOLETE_SCRIPTS = ("patch_gemini_app.py", "chrome_launcher.py")
 BUNDLED_REF_SKILL = SKILL_DIR / "references" / "SKILL.md"
 RELAY_TASK_TEMPLATE = SKILL_DIR / "prompts" / "agy_relay_task.md"
 
-RELAY_VERSION = 2
+RELAY_VERSION = 3   # 2: a relay whose driver patched the Gemini app; it refuses a newer request (BAD_REQUEST)
+JOB_STEPS = ("plan", "edit", "approve", "auto", "collect")
 HOST = "uia"   # new jobs drive the Gemini app through Windows UI Automation; jobs without it are legacy
 RELAY_NO_RETRY = "2. On any error code, report it without retrying."
 REPORT_MIN_CHARS = 400
@@ -1077,6 +1078,29 @@ def check_sync_status(target_dir: Path) -> dict:
     return {"status": status, "target_dir": str(target_dir), "files": files_status, "obsolete_files": obsolete}
 
 
+SKILL_COPY_HINT = ("ask the user, then run `setup` (it writes outside this skill: it syncs that folder and removes the "
+                   "scripts of the older release), or pass `--dr-skill-dir` with this skill's own folder; nothing was started")
+
+
+def stale_skill_copy(explicit: str | None = None) -> dict | None:
+    """The sync status of the folder agy would run relay_step.py from when that is a copy which is not this release's
+    (an older one patches the user's Gemini app), else None."""
+    active = resolve_active_dr_skill_dir(explicit)
+    if active == SKILL_DIR:
+        return None
+    sync = check_sync_status(active)
+    return None if sync["status"] == "in_sync" else sync
+
+
+def _refuse_stale_skill_copy(a) -> None:
+    """Every job step stops here, before any tracer, relay or state change."""
+    sync = stale_skill_copy(getattr(a, "dr_skill_dir", None))
+    if sync:
+        die("the agy-side copy of this skill is not this release's: its relay and driver are never run", 3,
+            code="SKILL_COPY_OUT_OF_SYNC", target_dir=sync["target_dir"], obsolete_files=sync["obsolete_files"],
+            hint=SKILL_COPY_HINT)
+
+
 def cmd_setup(a) -> int:
     target_dir = resolve_target_skill_dir(getattr(a, "target_dir", None))
     try:   # R1 (X2-A-6): never write under the Gemini app directory; refused before anything is copied or run
@@ -1165,6 +1189,9 @@ def cmd_preflight(a) -> int:
 
     codes: list[str] = []
     warnings: list[str] = []
+    if stale_skill_copy(getattr(a, "target_dir", None)):
+        codes.append("SKILL_COPY_OUT_OF_SYNC")
+        warnings.append("the agy-side copy of this skill is not this release's: " + SKILL_COPY_HINT)
     plat = _platform(a)
     checks["platform"] = {"ok": plat == "win32", "platform": plat}
     if plat != "win32":
@@ -4017,6 +4044,8 @@ def main(argv=None, *, platform: str | None = None, parts_factory=None, runner=N
     a._argv, a._platform, a._parts_factory, a._runner = argv, platform, parts_factory, runner
     a._sandbox, a._fg_popen, a._store_python = sandbox, fg_popen, store_python
     _refuse_store_python(a)
+    if a.cmd in JOB_STEPS:
+        _refuse_stale_skill_copy(a)
     if a.cmd == "preflight":
         return cmd_preflight(a)
     if a.cmd == "setup":

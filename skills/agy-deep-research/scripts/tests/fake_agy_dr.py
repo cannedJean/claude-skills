@@ -145,7 +145,7 @@ def pin_conversation(relay_dir: Path, req: dict, url: str) -> dict:
 
 
 def error_result(req: dict, code: str, message: str, **extra) -> dict:
-    return {"relay_version": 2, "step": req.get("step"), "seq": req.get("seq", 1), "status": "error", "code": code,
+    return {"relay_version": 3, "step": req.get("step"), "seq": req.get("seq", 1), "status": "error", "code": code,
             "message": message, "exit_code": 2, "finished_at": now_iso(), **extra}
 
 
@@ -214,7 +214,7 @@ def run_bg_worker(job_dir: Path, scenario: str) -> int:
     out_file.write_text(report_md, encoding="utf-8")
 
     res = {
-        "relay_version": 2,
+        "relay_version": 3,
         "step": step,
         "seq": seq,
         "status": "completed",
@@ -291,7 +291,7 @@ def main(argv=None) -> int:
             url = {"plan_owned": SHARED_URL, "plan_no_id": "https://gemini.google.com/app"}.get(scenario, job_conversation_url(job_dir))
             pinned = pin_conversation(relay_dir, req, url) if scenario != "plan_no_id" else {}
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "plan",
                 "seq": seq,
                 "status": "plan_ready",
@@ -322,7 +322,7 @@ def main(argv=None) -> int:
             )
             url = {"edit_foreign": FOREIGN_URL, "edit_no_id": "https://gemini.google.com/app"}.get(scenario, own_url(req, job_dir))
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "edit",
                 "seq": seq,
                 "status": "plan_revised",
@@ -357,7 +357,7 @@ def main(argv=None) -> int:
                 stderr=subprocess.DEVNULL,
             )
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": step,
                 "seq": seq,
                 "status": "started",
@@ -381,7 +381,7 @@ def main(argv=None) -> int:
             out_file.write_text(report_md, encoding="utf-8")
             pinned = pin_conversation(relay_dir, req, own_url(req, job_dir))
             dr_payload = {
-                "relay_version": 2,
+                "relay_version": 3,
                 "step": "collect",
                 "seq": seq,
                 "status": "completed",
