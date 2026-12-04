@@ -2,6 +2,7 @@ import sandbox  # noqa: F401  (must stay the first import: blocks real-app acces
 # test_gemini_host_win32.py - Host orchestration (ensure / instances / close / lock) against a fake HostOS.
 # No real desktop, window, process or PowerShell is touched: Host only talks to FakeOS, and Win32HostOS is only
 # called to prove it refuses everything inside the test sandbox.
+import atexit
 import json
 import os
 import shutil
@@ -19,6 +20,8 @@ PROFILE = r"C:\Users\Me\AppData\Local\agy-deep-research\gemini-profile"
 OURS = gh.DESKTOP_NAME
 UDD = "--user-data-dir=" + PROFILE
 T0 = 1_000_000.0
+TMP = tempfile.mkdtemp(prefix="agy-dr-host-")   # every host of this process; removed at exit
+atexit.register(shutil.rmtree, TMP, True)
 
 
 class FakeOS:
@@ -137,7 +140,7 @@ def start_d2_instance(fake, browser=7000, window_at=2.0, state_at=3.0, desktop=O
 
 
 def make_host(fake, lock_path=None, state_path=None, env=None):
-    tmp = tempfile.mkdtemp(prefix="agy-dr-host-")
+    tmp = tempfile.mkdtemp(dir=TMP)
     cfg = gh.HostConfig(stub=STUB, profile_dir=PROFILE, lock_path=lock_path or os.path.join(tmp, "host.lock"),
         state_path=state_path or os.path.join(tmp, "host.json"), clock=fake.clock, sleep=fake.sleep,
         environ=env if env is not None else {"PATH": "x", "NODE_OPTIONS": "y",
@@ -711,7 +714,7 @@ class StateFileTests(unittest.TestCase):
 
 class LockTests(unittest.TestCase):
     def test_lock_contention_is_host_busy(self):
-        path = os.path.join(tempfile.mkdtemp(prefix="agy-dr-lock-"), "sub", "host.lock")
+        path = os.path.join(tempfile.mkdtemp(dir=TMP), "sub", "host.lock")
         a, b = make_host(FakeOS(), lock_path=path), make_host(FakeOS(), lock_path=path)
         with a.lock():
             with self.assertRaises(gh.HostError) as cm:
