@@ -286,7 +286,7 @@ Claude Code
 
 ## 22. 현재 상태
 
-> **2026-11-27 갱신: 현재 상태는 `docs/superpowers/handoff/2026-11-27-agy-deep-research-uia-handoff.md`를 본다.** 새 세션용 프롬프트는 같은 폴더의 `2026-11-27-agy-deep-research-uia-resume-prompt.md`. 아래는 2026-11-26 17:50 시점 기록으로, 역사 자료로만 남긴다.
+> **2026-11-27 갱신: 현재 상태는 `docs/superpowers/handoff/2026-11-27-agy-deep-research-uia-handoff.md`를 본다.** 아래는 2026-11-26 17:50 시점 기록으로, 역사 자료로만 남긴다.
 
 ### 22.0 (기록) 2026-11-26 17:50, 사용자 지시로 작업 종료
 
